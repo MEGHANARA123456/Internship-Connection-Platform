@@ -2,10 +2,11 @@
 # Pydantic models for profile-related data validation.
 # -----------------------------------------------------------------------------
 
-from datetime import datetime
 import re
+from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class StudentProfileUpdate(BaseModel):
@@ -93,3 +94,125 @@ class ResumeResponse(BaseModel):
     content_type: str
     file_size: int
     uploaded_at: datetime | None = None
+
+
+class ResumeEducation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    institution: str | None = Field(default=None, max_length=255)
+    degree: str | None = Field(default=None, max_length=255)
+    field: str | None = Field(default=None, max_length=255)
+    start_date: str | None = Field(default=None, max_length=40)
+    end_date: str | None = Field(default=None, max_length=40)
+    graduation_year: int | None = None
+
+
+class ResumeExperience(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    company: str | None = Field(default=None, max_length=255)
+    title: str | None = Field(default=None, max_length=255)
+    start_date: str | None = Field(default=None, max_length=40)
+    end_date: str | None = Field(default=None, max_length=40)
+    description: str | None = Field(default=None, max_length=5000)
+
+
+class ResumeProject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=5000)
+    technologies: list[str] = Field(default_factory=list, max_length=50)
+    url: str | None = Field(default=None, max_length=500)
+
+    @field_validator("technologies", mode="before")
+    @classmethod
+    def normalize_technologies(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [item.strip() for item in re.split(r"[,;\n]", value) if item.strip()]
+        return value
+
+
+class ResumeCertification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=255)
+    issuer: str | None = Field(default=None, max_length=255)
+    date: str | None = Field(default=None, max_length=40)
+
+
+class ResumeLinks(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    github: str | None = Field(default=None, max_length=500)
+    linkedin: str | None = Field(default=None, max_length=500)
+    portfolio: str | None = Field(default=None, max_length=500)
+
+
+class ParsedResumeData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=255)
+    email: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=40)
+    headline: str | None = Field(default=None, max_length=255)
+    summary: str | None = Field(default=None, max_length=10000)
+    skills: list[str] = Field(default_factory=list, max_length=100)
+    education: list[ResumeEducation] = Field(default_factory=list, max_length=20)
+    experience: list[ResumeExperience] = Field(default_factory=list, max_length=30)
+    projects: list[ResumeProject] = Field(default_factory=list, max_length=30)
+    certifications: list[ResumeCertification] = Field(default_factory=list, max_length=30)
+    links: ResumeLinks = Field(default_factory=ResumeLinks)
+
+    @field_validator(
+        "skills",
+        "education",
+        "experience",
+        "projects",
+        "certifications",
+        mode="before",
+    )
+    @classmethod
+    def deduplicate_skills(cls, value: object) -> object:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return value
+        if value and not all(isinstance(item, str) for item in value):
+            return value
+        seen: set[str] = set()
+        skills = []
+        for item in value:
+            if isinstance(item, str):
+                skill = item.strip()
+                if len(skill) > 100:
+                    raise ValueError("Skill names must be at most 100 characters")
+                if skill and skill.casefold() not in seen:
+                    seen.add(skill.casefold())
+                    skills.append(skill)
+        return skills
+
+    @field_validator("links", mode="before")
+    @classmethod
+    def default_missing_links(cls, value: object) -> object:
+        return {} if value is None else value
+
+
+class ResumeParsePreviewResponse(BaseModel):
+    resume_id: int
+    filename: str
+    parsed: ParsedResumeData
+
+
+class ResumeParseConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parsed: ParsedResumeData
+    field_actions: dict[str, Literal["replace", "keep", "merge"]]
+
+
+class ResumeParsedDataResponse(BaseModel):
+    parsed: ParsedResumeData | None
+    is_preview: bool

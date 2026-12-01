@@ -78,6 +78,7 @@ class StudentProfile(Base):
     graduation_year: Mapped[int] = mapped_column()
     bio: Mapped[str | None] = mapped_column(Text)
     skills: Mapped[str] = mapped_column(Text, default="")
+    resume_details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     institution_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     avatar_storage_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -250,6 +251,7 @@ class Resume(Base):
     )
     content_type: Mapped[str] = mapped_column(String(100))
     file_size: Mapped[int] = mapped_column()
+    parse_preview: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     uploaded_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

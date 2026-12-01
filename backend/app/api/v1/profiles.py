@@ -2,21 +2,41 @@
 # Profile endpoints for student, company, and user profile management.
 # -----------------------------------------------------------------------------
 
-from datetime import datetime, timezone
 import asyncio
+import logging
+import re
+import time
+import zipfile
+from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
-from uuid import uuid4
 from typing import Annotated, Any
-from urllib.parse import quote
-
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from fastapi.responses import RedirectResponse, StreamingResponse
-from sqlalchemy import delete, or_, select
+from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 from app.api.v1.dependencies import DbSession, require_roles
 from app.core.config import get_settings
-from app.models import Application, CompanyProfile, Internship, Resume, StudentProfile, User, UserRole
-from app.schemas.profile import CompanyProfileUpdate, ProfileResponse, ResumeResponse, StudentHandlesUpdate, StudentProfileUpdate
+from app.models import (
+    Application,
+    CompanyProfile,
+    Internship,
+    Resume,
+    StudentProfile,
+    User,
+    UserRole,
+)
+from app.schemas.profile import (
+    CompanyProfileUpdate,
+    ParsedResumeData,
+    ProfileResponse,
+    ResumeParseConfirmRequest,
+    ResumeParsedDataResponse,
+    ResumeParsePreviewResponse,
+    ResumeResponse,
+    StudentHandlesUpdate,
+    StudentProfileUpdate,
+)
+from app.services.ai_usage import record_ai_usage_event
 from app.services.application_events import record_event
 from app.services.asset_storage import (
     asset_key,
@@ -26,8 +46,12 @@ from app.services.asset_storage import (
     materialize_asset,
     sanitize_filename,
 )
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import RedirectResponse, StreamingResponse
+from sqlalchemy import delete, or_, select
 
 router = APIRouter(prefix="/profiles", tags=["profiles"])
+logger = logging.getLogger(__name__)
 student_only = Annotated[User, Depends(require_roles(UserRole.STUDENT))] # type: ignore
 company_only = Annotated[User, Depends(require_roles(UserRole.COMPANY))] # type: ignore
 ALLOWED_TYPES = {"application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
@@ -166,6 +190,35 @@ async def validate_resume(upload: UploadFile) -> bytes:
     content = await upload.read(get_settings().max_resume_size_mb * 1024 * 1024 + 1)
     if len(content) > get_settings().max_resume_size_mb * 1024 * 1024:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Resume exceeds the size limit")
+    signatures = {
+        ".pdf": content.startswith(b"%PDF-"),
+        ".doc": content.startswith(bytes.fromhex("D0CF11E0A1B11AE1")),
+        ".docx": content.startswith(b"PK\x03\x04"),
+    }
+    if not signatures[extension]:
+        raise HTTPException(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            "Resume file contents do not match the selected file type",
+        )
+    if extension == ".docx":
+        try:
+            with zipfile.ZipFile(BytesIO(content)) as archive:
+                names = set(archive.namelist())
+                uncompressed_size = sum(item.file_size for item in archive.infolist())
+        except zipfile.BadZipFile:
+            raise HTTPException(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                "Resume file contents do not match the selected file type",
+            ) from None
+        if (
+            "[Content_Types].xml" not in names
+            or "word/document.xml" not in names
+            or uncompressed_size > 25 * 1024 * 1024
+        ):
+            raise HTTPException(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                "Resume file contents do not match the selected file type",
+            )
     return content
 
 
@@ -188,6 +241,11 @@ async def upload_resume(user: student_only, db: DbSession, file: UploadFile = Fi
     old_key = existing.storage_key if existing else None
     old_backend = existing.storage_backend if existing else None
     try:
+        profile = await db.scalar(
+            select(StudentProfile).where(StudentProfile.user_id == user.id)
+        )
+        if profile is not None:
+            profile.resume_details = None
         if existing:
             existing.original_filename = sanitize_filename(file.filename, fallback=stored_name)
             existing.stored_filename = stored_name
@@ -196,6 +254,7 @@ async def upload_resume(user: student_only, db: DbSession, file: UploadFile = Fi
             existing.content_type = file.content_type or "application/octet-stream"
             existing.file_size = len(content)
             existing.uploaded_at = datetime.now(timezone.utc)
+            existing.parse_preview = None
             resume = existing
         else:
             resume = Resume(
@@ -243,6 +302,34 @@ async def get_my_resume(user: student_only, db: DbSession) -> Resume:
     if resume is None:
         raise HTTPException(404, "No resume uploaded")
     return resume
+
+
+@router.delete("/student/resume/parsed", status_code=204)
+async def delete_parsed_resume_data(
+    user: student_only,
+    db: DbSession,
+) -> None:
+    """Remove saved extraction data and any unconfirmed preview, leaving profile fields intact."""
+    profile = await db.scalar(
+        select(StudentProfile).where(StudentProfile.user_id == user.id)
+    )
+    resume = await db.scalar(select(Resume).where(Resume.student_id == user.id))
+    if profile is not None:
+        profile.resume_details = None
+    if resume is not None:
+        resume.parse_preview = None
+    await db.commit()
+
+
+@router.delete("/student/resume/preview", status_code=204)
+async def discard_resume_preview(
+    user: student_only,
+    db: DbSession,
+) -> None:
+    resume = await db.scalar(select(Resume).where(Resume.student_id == user.id))
+    if resume is not None:
+        resume.parse_preview = None
+        await db.commit()
 
 
 @router.get("/resume/{resume_id}", response_model=ResumeResponse)
@@ -294,6 +381,11 @@ async def delete_resume(resume_id: int, user: student_only, db: DbSession) -> No
     key = resume.storage_key or asset_key("resumes", resume.stored_filename)
     storage = get_asset_storage(resume.storage_backend, settings=get_settings())
     await asyncio.to_thread(storage.delete, key)
+    profile = await db.scalar(
+        select(StudentProfile).where(StudentProfile.user_id == user.id)
+    )
+    if profile is not None:
+        profile.resume_details = None
     await db.delete(resume)
     await db.commit()
 
@@ -332,6 +424,255 @@ async def parse_student_resume(user: student_only, db: DbSession) -> dict[str, A
     }
 
 
+_PROFILE_RESUME_FIELDS = {
+    "full_name",
+    "email",
+    "phone",
+    "headline",
+    "bio",
+    "skills",
+    "university",
+    "major",
+    "graduation_year",
+    "education",
+    "experience",
+    "projects",
+    "certifications",
+    "github",
+    "linkedin",
+    "portfolio",
+}
+
+
+def _resume_field_values(parsed: ParsedResumeData) -> dict[str, Any]:
+    first_education = parsed.education[0] if parsed.education else None
+    return {
+        "full_name": parsed.name,
+        "email": parsed.email,
+        "phone": parsed.phone,
+        "headline": parsed.headline,
+        "bio": parsed.summary,
+        "skills": parsed.skills,
+        "university": first_education.institution if first_education else None,
+        "major": first_education.field or first_education.degree if first_education else None,
+        "graduation_year": first_education.graduation_year if first_education else None,
+        "education": [item.model_dump(mode="json") for item in parsed.education],
+        "experience": [item.model_dump(mode="json") for item in parsed.experience],
+        "projects": [item.model_dump(mode="json") for item in parsed.projects],
+        "certifications": [
+            item.model_dump(mode="json") for item in parsed.certifications
+        ],
+        "github": parsed.links.github,
+        "linkedin": parsed.links.linkedin,
+        "portfolio": parsed.links.portfolio,
+    }
+
+
+def _has_resume_value(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        return bool(value)
+    return value is not None
+
+
+def _github_username(value: str) -> str | None:
+    cleaned = value.strip()
+    parsed = urlsplit(cleaned)
+    if parsed.hostname:
+        if parsed.hostname.casefold() not in {"github.com", "www.github.com"}:
+            return None
+        candidate = parsed.path.strip("/").split("/", 1)[0]
+    else:
+        candidate = cleaned.removeprefix("@").split("/", 1)[0]
+    if len(candidate) > 39 or not re.fullmatch(
+        r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", candidate
+    ):
+        return None
+    return candidate
+
+
+@router.post(
+    "/student/resume/preview",
+    response_model=ResumeParsePreviewResponse,
+)
+async def preview_student_resume(
+    user: student_only,
+    db: DbSession,
+) -> ResumeParsePreviewResponse:
+    """Parse the owner's PDF/DOCX resume and persist only a reviewable preview."""
+    resume = await db.scalar(select(Resume).where(Resume.student_id == user.id))
+    if resume is None:
+        raise HTTPException(404, "Upload a resume before parsing it")
+    extension = Path(resume.original_filename).suffix.lower()
+    if extension not in {".pdf", ".docx"}:
+        raise HTTPException(415, "Resume parsing supports PDF and DOCX files")
+    storage = get_asset_storage(resume.storage_backend, settings=get_settings())
+    key = resume.storage_key or asset_key("resumes", resume.stored_filename)
+    if not await asyncio.to_thread(storage.exists, key):
+        raise HTTPException(404, "Resume file not found")
+    content = await asyncio.to_thread(storage.read_bytes, key)
+    from app.services.resume_profile_parser import (
+        ResumeParseError,
+        extract_resume_text,
+        parse_resume_text_with_metadata,
+    )
+
+    started = time.perf_counter()
+    try:
+        text = await asyncio.to_thread(extract_resume_text, content, extension)
+        parse_result = await parse_resume_text_with_metadata(text)
+        parsed = parse_result.parsed
+    except ResumeParseError as exc:
+        logger.warning(
+            "Resume parsing failed: reason=%s provider=%s model=%s status=%s",
+            exc.code,
+            exc.provider or "unknown",
+            exc.model or "unknown",
+            exc.http_status if exc.http_status is not None else "none",
+        )
+        record_ai_usage_event(
+            db,
+            feature="resume",
+            status="FAILED",
+            duration_ms=round((time.perf_counter() - started) * 1000),
+            provider=exc.provider,
+            model=exc.model,
+            error_code=exc.code,
+            http_status=exc.http_status,
+        )
+        await db.commit()
+        if exc.code in {"scanned_pdf_not_supported", "resume_has_no_text"}:
+            raise HTTPException(422, "This resume has no extractable text. Scanned PDFs are not supported.") from None
+        if exc.code in {"invalid_resume_file", "unsupported_resume_type"}:
+            raise HTTPException(422, "The resume file could not be read") from None
+        if exc.code == "resume_parser_invalid_response":
+            raise HTTPException(502, "Resume parsing returned invalid data after retrying") from None
+        if exc.code == "resume_parser_not_configured":
+            raise HTTPException(503, "Resume parsing is not configured. Contact an administrator.") from None
+        provider_messages = {
+            "provider_timeout": "The AI provider timed out while parsing this resume. Please retry.",
+            "provider_unavailable": "The AI provider is unavailable while parsing this resume. Please retry.",
+            "provider_rate_limit": "The AI provider is rate-limited. Please retry shortly.",
+            "provider_quota": "The AI provider has no available quota. Contact an administrator.",
+            "provider_invalid_key": "The AI provider rejected its credentials. Contact an administrator.",
+            "provider_bad_model": "The configured AI model was not found. Contact an administrator.",
+            "provider_rejected_request": "The AI provider rejected the resume parsing request.",
+        }
+        raise HTTPException(
+            502,
+            provider_messages.get(
+                exc.code,
+                "The AI provider failed while parsing this resume. Please retry.",
+            ),
+        ) from None
+
+    record_ai_usage_event(
+        db,
+        feature="resume",
+        status="SUCCEEDED",
+        duration_ms=round((time.perf_counter() - started) * 1000),
+        provider=parse_result.provider,
+        model=parse_result.model,
+    )
+    resume.parse_preview = parsed.model_dump(mode="json")
+    await db.commit()
+    return ResumeParsePreviewResponse(
+        resume_id=resume.id,
+        filename=resume.original_filename,
+        parsed=parsed,
+    )
+
+
+@router.post("/student/resume/confirm", response_model=ProfileResponse)
+async def confirm_student_resume_parse(
+    data: ResumeParseConfirmRequest,
+    user: student_only,
+    db: DbSession,
+) -> ProfileResponse:
+    """Apply only explicitly selected preview fields to the authenticated student's profile."""
+    resume = await db.scalar(select(Resume).where(Resume.student_id == user.id))
+    if resume is None or resume.parse_preview is None:
+        raise HTTPException(409, "Parse a resume to create a preview before confirming")
+    profile = await db.scalar(
+        select(StudentProfile).where(StudentProfile.user_id == user.id)
+    )
+    if profile is None:
+        raise HTTPException(404, "Student profile not found")
+    if set(data.field_actions) - _PROFILE_RESUME_FIELDS:
+        raise HTTPException(422, "Unknown resume profile field")
+
+    parsed_values = _resume_field_values(data.parsed)
+    selected_fields = {
+        field: value
+        for field, value in parsed_values.items()
+        if _has_resume_value(value)
+    }
+    if not selected_fields.keys() <= data.field_actions.keys():
+        raise HTTPException(422, "Choose an action for every parsed field")
+    for field, value in selected_fields.items():
+        action = data.field_actions[field]
+        if action == "merge" and field != "skills":
+            raise HTTPException(422, "Only skills can be merged")
+        if action == "keep":
+            continue
+        if field == "skills":
+            current = [
+                skill.strip()
+                for skill in (profile.skills or "").split(",")
+                if skill.strip()
+            ]
+            merged: list[str] = []
+            seen: set[str] = set()
+            candidates = (current if action == "merge" else []) + value
+            for skill in candidates:
+                if skill.casefold() not in seen:
+                    seen.add(skill.casefold())
+                    merged.append(skill)
+            profile.skills = ", ".join(merged)
+        elif field in {"full_name", "bio", "university", "major", "graduation_year"}:
+            setattr(profile, field, value)
+        elif field == "github":
+            username = _github_username(value)
+            if username is not None:
+                profile.github_username = username
+
+    details = dict(profile.resume_details or {})
+    details["parsed"] = data.parsed.model_dump(mode="json")
+    profile_data = dict(details.get("profile_data") or {})
+    profile_data.update({
+        field: selected_fields[field]
+        for field, action in data.field_actions.items()
+        if action != "keep" and field in selected_fields
+    })
+    details["profile_data"] = profile_data
+    profile.resume_details = details
+    resume.parse_preview = None
+    await db.commit()
+    await db.refresh(profile)
+    return profile_response(profile)
+
+
+@router.get(
+    "/student/resume/parsed",
+    response_model=ResumeParsedDataResponse,
+)
+async def get_parsed_resume_data(
+    user: student_only,
+    db: DbSession,
+) -> ResumeParsedDataResponse:
+    profile = await db.scalar(
+        select(StudentProfile).where(StudentProfile.user_id == user.id)
+    )
+    resume = await db.scalar(select(Resume).where(Resume.student_id == user.id))
+    preview = resume.parse_preview if resume else None
+    parsed = preview or ((profile.resume_details or {}).get("parsed") if profile else None)
+    return ResumeParsedDataResponse(
+        parsed=ParsedResumeData.model_validate(parsed) if parsed else None,
+        is_preview=bool(preview),
+    )
+
+
 @router.post("/student/resume/apply-parsed")
 async def apply_parsed_resume_to_profile(user: student_only, db: DbSession) -> dict[str, Any]:
     """Parse the student?s resume and apply extracted profile fields, returning the fields updated."""
@@ -360,7 +701,7 @@ async def apply_parsed_resume_to_profile(user: student_only, db: DbSession) -> d
     updated_fields = []
     if parsed["skills"]:
         current_skills = {s.strip() for s in profile.skills.split(",") if s.strip()}
-        merged_skills = sorted(list(current_skills.union(set(parsed["skills"]))))
+        merged_skills = sorted(current_skills.union(set(parsed["skills"])))
         profile.skills = ", ".join(merged_skills)
         updated_fields.append("skills")
 
