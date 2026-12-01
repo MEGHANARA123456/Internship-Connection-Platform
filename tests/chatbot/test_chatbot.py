@@ -28,14 +28,14 @@ from app.models import ChatbotFeedback, User, UserRole
 from app.schemas.chatbot import ChatAskRequest, ChatFeedbackRequest
 from app.services.audit import AuditEventSummary
 from app.services.chatbot_service import (
+    ChatbotProviderFailure,
     ChatbotService,
-    NO_EVIDENCE_ANSWER,
     _is_allowed_live_route,
     _links_for,
+    _load_curated_answers,
     _render_retrieval_answer,
     _suggested_followups,
     _truncate_answer,
-    _load_curated_answers,
 )
 from httpx import ASGITransport, AsyncClient
 
@@ -68,6 +68,11 @@ class FailingProvider:
     async def rewrite(self, payload: ProviderPayload) -> ProviderResult:
         self.calls += 1
         raise self.error
+
+
+class CommitOnlyDb:
+    async def commit(self) -> None:
+        return None
 
 
 def _config(**changes) -> ChatbotConfig:
@@ -545,7 +550,7 @@ async def test_llm_mode_calls_openai_compatible_provider(monkeypatch) -> None:
 
 
 @pytest.mark.anyio
-async def test_provider_429_falls_back_and_honors_retry_after(monkeypatch, caplog) -> None:
+async def test_provider_429_returns_failure_and_honors_retry_after(monkeypatch, caplog) -> None:
     from email.message import Message
     from urllib.error import HTTPError
 
@@ -568,8 +573,11 @@ async def test_provider_429_falls_back_and_honors_retry_after(monkeypatch, caplo
         raise HTTPError("https://chat.example.test", 429, "rate limited", headers, None)
 
     monkeypatch.setattr(service.provider, "_post", rate_limited)
-    with caplog.at_level(logging.WARNING, logger="internsphere.chatbot"):
-        answer, _, _, used_fallback, _, reason, retry_after = await service._answer_with_provider(
+    with (
+        caplog.at_level(logging.WARNING, logger="internsphere.chatbot"),
+        pytest.raises(ChatbotProviderFailure) as failure,
+    ):
+        await service._answer_with_provider(
             "How do students apply to an internship?",
             [],
             "student",
@@ -578,10 +586,8 @@ async def test_provider_429_falls_back_and_honors_retry_after(monkeypatch, caplo
             "user-fingerprint",
         )
 
-    assert used_fallback
-    assert reason == "provider_rate_limited"
-    assert retry_after == 37
-    assert "Common reasons an application cannot be submitted" in answer
+    assert failure.value.failure_code == "provider_rate_limited"
+    assert failure.value.retry_after == 37
     assert service.provider_budget.snapshot()["provider_cooldown_seconds"] == 37
     assert "How do students apply" not in caplog.text
     assert "local-test-key" not in caplog.text
@@ -644,7 +650,7 @@ async def test_primary_provider_failure_uses_secondary_once(caplog) -> None:
 
 
 @pytest.mark.anyio
-async def test_both_providers_failing_returns_retrieval_answer(caplog) -> None:
+async def test_all_provider_failures_raise_a_specific_error(caplog) -> None:
     primary = FailingProvider(RuntimeError("primary response invalid"))
     fallback = FailingProvider(RuntimeError("fallback response invalid"))
     service = ChatbotService(
@@ -658,8 +664,11 @@ async def test_both_providers_failing_returns_retrieval_answer(caplog) -> None:
         ) if item.id.startswith("applying#")
     )
 
-    with caplog.at_level(logging.WARNING, logger="internsphere.chatbot"):
-        answer, sources, _, used_retrieval_fallback, _, reason, _ = await service._answer_with_provider(
+    with (
+        caplog.at_level(logging.WARNING, logger="internsphere.chatbot"),
+        pytest.raises(ChatbotProviderFailure) as failure,
+    ):
+        await service._answer_with_provider(
             "question-not-for-logs",
             [],
             "student",
@@ -668,10 +677,7 @@ async def test_both_providers_failing_returns_retrieval_answer(caplog) -> None:
             "user-fingerprint",
         )
 
-    assert answer != NO_EVIDENCE_ANSWER
-    assert sources
-    assert used_retrieval_fallback
-    assert reason == "provider_fallback_failed"
+    assert failure.value.failure_code == "provider_unavailable"
     assert primary.calls == fallback.calls == 1
     assert service.metrics["provider_fallback_attempts"] == 1
     assert service.metrics["provider_fallback_failures"] == 1
@@ -765,6 +771,12 @@ async def test_llm_payload_contains_only_redacted_question_and_history() -> None
         item for item in service.retriever.retrieve(
             "How do students apply to an internship?", "student", top_k=8
         ) if item.id.startswith("applying#")
+    )
+    provider.result = ProviderResult(
+        True,
+        "Open Applications to review your submissions.",
+        (passage.id,),
+        0.9,
     )
     await service._answer_with_provider(
         "How do I apply with email demo.student@example.test?",
@@ -1170,7 +1182,7 @@ def test_output_rejects_external_or_unapproved_routes() -> None:
 
 
 @pytest.mark.anyio
-async def test_invalid_provider_output_falls_back_to_curated_content(caplog) -> None:
+async def test_invalid_provider_output_returns_provider_failure(caplog) -> None:
     provider = FakeProvider(ProviderResult(
         True,
         "Use /admin/users to review it.",
@@ -1183,17 +1195,14 @@ async def test_invalid_provider_output_falls_back_to_curated_content(caplog) -> 
             "How do students apply to an internship?", "student", top_k=8
         ) if item.id.startswith("applying#")
     )
-    with caplog.at_level(logging.WARNING, logger="internsphere.chatbot"):
-        answer, sources, links, used_fallback, needs_clarification, _, _ = await service._answer_with_provider(
+    with (
+        caplog.at_level(logging.WARNING, logger="internsphere.chatbot"),
+        pytest.raises(ChatbotProviderFailure) as failure,
+    ):
+        await service._answer_with_provider(
             "How do students apply to an internship?", [], "student", "applications", [passage]
         )
-    assert "/admin/users" not in answer
-    assert used_fallback
-    assert "Common reasons an application cannot be submitted" in answer
-    assert "answer service" not in answer
-    assert sources
-    assert all(route in {"/applications", "/opportunities"} for _, route in links)
-    assert needs_clarification is None
+    assert failure.value.failure_code == "provider_invalid_response"
     assert "question" not in caplog.text
 
 
@@ -1228,7 +1237,7 @@ async def test_ambiguous_live_query_returns_a_clarification_without_running_a_to
     app.dependency_overrides[get_current_user_optional] = lambda: SimpleNamespace(
         role=SimpleNamespace(value="COMPANY")
     )
-    app.dependency_overrides[get_db] = lambda: object()
+    app.dependency_overrides[get_db] = CommitOnlyDb
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(
@@ -1252,33 +1261,23 @@ async def test_ambiguous_live_query_returns_a_clarification_without_running_a_to
 
 
 @pytest.mark.anyio
-async def test_provider_failure_returns_retrieval_answer_with_notice(caplog) -> None:
+async def test_provider_failure_raises_clear_failure(caplog) -> None:
     class FailedProvider:
         async def rewrite(self, _payload):
             raise RuntimeError("provider unavailable")
 
     service = ChatbotService(config=_config(mode="llm"), provider=FailedProvider())
-    with caplog.at_level(logging.INFO, logger="internsphere.chatbot"):
-        result = await service.ask(
+    with (
+        caplog.at_level(logging.INFO, logger="internsphere.chatbot"),
+        pytest.raises(ChatbotProviderFailure) as failure,
+    ):
+        await service.ask(
             "How is the internship match percentage calculated?",
             [],
             "student",
             "applications",
         )
-
-    assert result.answer
-    assert "match" in result.answer.casefold()
-    assert "provider unavailable" not in result.answer
-    request_log = next(record for record in caplog.records if record.message == "chatbot_request")
-    assert request_log.chatbot_meta["path"] == "fallback"
-    assert request_log.chatbot_meta["latency_ms"] >= 0
-    assert set(request_log.chatbot_meta) == {
-        "path",
-        "category",
-        "latency_ms",
-        "source_ids",
-        "retrieval",
-    }
+    assert failure.value.failure_code == "provider_unavailable"
 
 
 def test_output_safety_accepts_known_company_route_templates() -> None:
@@ -1954,11 +1953,10 @@ async def test_admin_status_reports_provider_names_and_fallback_counters(monkeyp
 
 @pytest.mark.anyio
 async def test_chatbot_feedback_persists_only_metadata() -> None:
-    from sqlalchemy import select
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
     import app.chatbot.router as chatbot_router
     from app.models.base import Base
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -1989,7 +1987,7 @@ async def test_chatbot_feedback_persists_only_metadata() -> None:
 
 @pytest.mark.anyio
 async def test_smoke_reports_provider_failure_without_sensitive_details(monkeypatch, capsys) -> None:
-    import app.chatbot.smoke as smoke
+    from app.chatbot import smoke
 
     config = _config(
         mode="llm",
@@ -2126,7 +2124,7 @@ async def _ask_chatbot_with_history(monkeypatch, user, message, history, tool_an
     monkeypatch.setattr(chatbot_router, "_service", ChatbotService(config=_config()))
     monkeypatch.setattr(chatbot_router, "execute_read_tool", execute)
     app.dependency_overrides[get_current_user_optional] = lambda: user
-    app.dependency_overrides[get_db] = lambda: object()
+    app.dependency_overrides[get_db] = CommitOnlyDb
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(

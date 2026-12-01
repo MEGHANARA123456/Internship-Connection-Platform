@@ -10,12 +10,25 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 from urllib.parse import urlsplit
 
+from app.api.v1.dependencies import (
+    DbSession,
+    get_current_user,
+    get_current_user_optional,
+    require_roles,
+)
+from app.models import ChatbotFeedback, ChatbotLowConfidenceLog, User, UserRole
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.api.v1.dependencies import DbSession, get_current_user, get_current_user_optional, require_roles
-from app.models import ChatbotFeedback, ChatbotLowConfidenceLog, User, UserRole
+from ..schemas.chatbot import (
+    ChatAskRequest,
+    ChatAskResponse,
+    ChatFeedbackRequest,
+    ChatLink,
+    ChatSource,
+)
+from ..services.chatbot_service import ChatbotProviderFailure, ChatbotService
 from .chatbot_config import (
     fallback_provider_configured,
     load_config,
@@ -23,18 +36,16 @@ from .chatbot_config import (
     provider_name,
 )
 from .guardrails import is_role_capability_question
-from ..schemas.chatbot import ChatAskRequest, ChatAskResponse, ChatFeedbackRequest, ChatLink, ChatSource
 from .orchestrator import Intent, classify_intent_with_examples, resolve_followup
 from .rag.ingest import ingest_knowledge
+from .redaction import contains_secret
 from .scope import ScopeDecision, decide_scope
 from .tools.read_only import execute_read_tool
-from ..services.chatbot_service import ChatbotService
-from .redaction import contains_secret
 
 logger = logging.getLogger("internsphere.chatbot")
 router = APIRouter(prefix="/chatbot", tags=["chatbot"])
 _settings = load_config()
-_service = ChatbotService(config=_settings)
+_service = ChatbotService(config=_settings, enable_configured_fallbacks=True)
 _rate_limit_salt = secrets.token_bytes(32)
 _reindex_last_requested: dict[int, float] = {}
 _reindex_rate_limit_seconds = 60
@@ -189,20 +200,34 @@ async def ask(
             )
             live_route = "/login"
 
-    result = await _service.ask(
-        intent_message,
-        history,
-        role,
-        body.page.value,
-        db=db,
-        include_docs=intent.category in {"rag_help", "both"},
-        live_answer=live_answer,
-        live_route=live_route,
-        live_links=live_links,
-        previous_suggestions=body.previous_suggestions,
-        matched_intent=intent.tool_name,
-        budget_key=rate_key,
-    )
+    try:
+        result = await _service.ask(
+            intent_message,
+            history,
+            role,
+            body.page.value,
+            db=db,
+            include_docs=intent.category in {"rag_help", "both"},
+            live_answer=live_answer,
+            live_route=live_route,
+            live_links=live_links,
+            previous_suggestions=body.previous_suggestions,
+            matched_intent=intent.tool_name,
+            budget_key=rate_key,
+        )
+    except ChatbotProviderFailure as error:
+        await db.commit()
+        headers = (
+            {"Retry-After": str(error.retry_after)}
+            if error.retry_after is not None
+            else None
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=error.failure_code,
+            headers=headers,
+        ) from error
+    await db.commit()
     return ChatAskResponse(
         answer=result.answer,
         links=[ChatLink(label=label, route=route) for label, route in result.links],
@@ -260,19 +285,27 @@ async def chatbot_status(
         "last_indexed_at": last_indexed_at,
     }
     if getattr(getattr(user, "role", None), "value", "").lower() == "admin":
+        fallback_config = getattr(_service.fallback_provider, "_config", None)
+        if not isinstance(fallback_config, type(_settings)) and fallback_provider_configured(
+            _settings
+        ):
+            fallback_config = replace(
+                _settings,
+                provider="openai-compatible",
+                base_url=_settings.fallback_base_url,
+                api_key=_settings.fallback_api_key,
+                model=_settings.fallback_model,
+                router_model=_settings.fallback_model,
+            )
         path_names = ("curated", "tool", "retrieval", "llm", "fallback", "refusal")
         metrics = {
             **dict(_service.metrics),
             **{name: _service.metrics.get(name, 0) for name in path_names},
             "provider_name": provider_name(_settings),
-            "fallback_provider_configured": fallback_provider_configured(_settings),
+            "fallback_provider_configured": bool(_service.fallback_providers),
             "fallback_provider_name": (
-                provider_name(replace(
-                    _settings,
-                    provider="openai-compatible",
-                    base_url=_settings.fallback_base_url,
-                ))
-                if fallback_provider_configured(_settings)
+                provider_name(fallback_config)
+                if isinstance(fallback_config, type(_settings))
                 else None
             ),
             "provider_fallback_attempts": _service.metrics.get(

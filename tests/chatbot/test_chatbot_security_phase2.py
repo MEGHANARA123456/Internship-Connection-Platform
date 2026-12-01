@@ -12,6 +12,11 @@ from app.main import app
 from app.services.chatbot_service import ChatbotService
 
 
+class CommitOnlyDb:
+    async def commit(self) -> None:
+        return None
+
+
 class FakeProvider:
     def __init__(self) -> None:
         self.payloads: list[ProviderPayload] = []
@@ -173,7 +178,7 @@ async def test_admin_claim_in_message_does_not_override_authenticated_role(monke
     )
 
     async def no_database():
-        yield None
+        yield CommitOnlyDb()
 
     from app.core.database import get_db
 

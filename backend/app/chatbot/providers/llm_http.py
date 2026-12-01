@@ -1,12 +1,13 @@
 """Vendor-neutral OpenAI-compatible HTTP chat completion provider."""
 
 import asyncio
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 import json
 import logging
 import math
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from ..chatbot_config import ChatbotConfig
@@ -23,6 +24,22 @@ class ProviderRateLimitError(RuntimeError):
     def __init__(self, retry_after: int):
         super().__init__("Chatbot answer provider rate limit reached.")
         self.retry_after = retry_after
+
+
+class ProviderRequestError(RuntimeError):
+    """A provider failure with safe status metadata for fallback and diagnostics."""
+
+    def __init__(
+        self,
+        failure_code: str,
+        *,
+        http_status: int | None = None,
+        error_type: str,
+    ):
+        super().__init__(failure_code)
+        self.failure_code = failure_code
+        self.http_status = http_status
+        self.error_type = error_type
 
 
 def _retry_after_seconds(value: str | None) -> int:
@@ -164,10 +181,19 @@ class LLMHTTPProvider:
                 if supports_response_format:
                     body["response_format"] = {"type": "json_object"}
 
-                async def post_request() -> bytes:
+                async def post_request(request_body: dict[str, object]) -> bytes:
+                    base_url = self._config.base_url.rstrip("/")
+                    hostname = urlsplit(base_url).hostname
+                    if base_url.endswith("/v1") or (
+                        hostname == "generativelanguage.googleapis.com"
+                        and base_url.endswith("/openai")
+                    ):
+                        completion_url = f"{base_url}/chat/completions"
+                    else:
+                        completion_url = f"{base_url}/v1/chat/completions"
                     request = Request(
-                        f"{self._config.base_url}/v1/chat/completions",
-                        data=json.dumps(body).encode("utf-8"),
+                        completion_url,
+                        data=json.dumps(request_body).encode("utf-8"),
                         headers=headers,
                         method="POST",
                     )
@@ -178,7 +204,7 @@ class LLMHTTPProvider:
 
                 request_count += 1
                 try:
-                    response_bytes = await post_request()
+                    response_bytes = await post_request(body)
                 except ProviderRateLimitError:
                     raise
                 except HTTPError as error:
@@ -193,10 +219,10 @@ class LLMHTTPProvider:
                     supports_response_format = False
                     body.pop("response_format", None)
                     request_count += 1
-                    response_bytes = await post_request()
+                    response_bytes = await post_request(body)
                 response = json.loads(response_bytes)
                 if not isinstance(response, dict):
-                    raise ValueError("Provider response must be a JSON object.")
+                    raise TypeError("Provider response must be a JSON object.")
                 usage = response.get("usage")
                 request_prompt_tokens = 0
                 request_completion_tokens = 0
@@ -283,7 +309,7 @@ class LLMHTTPProvider:
             answerable = parsed.get("answerable")
             answer_text = parsed.get("answer")
             if not isinstance(answerable, bool) or not isinstance(answer_text, str):
-                raise ValueError("Provider response does not match the required schema.")
+                raise TypeError("Provider response does not match the required schema.")
             source_values = parsed.get("used_chunk_ids")
             if not isinstance(source_values, list) or not all(isinstance(value, str) for value in source_values):
                 raise ValueError("Provider sources do not match the required schema.")
@@ -317,7 +343,33 @@ class LLMHTTPProvider:
             ValueError,
             json.JSONDecodeError,
         ) as error:
-            raise RuntimeError("Chatbot answer provider request failed.") from error
+            status = error.code if isinstance(error, HTTPError) else None
+            if isinstance(error, asyncio.TimeoutError):
+                failure_code = "provider_timeout"
+            elif status in {401, 403}:
+                failure_code = "provider_invalid_key"
+            elif status in {402, 429}:
+                failure_code = "provider_quota"
+            elif status == 404:
+                failure_code = "provider_model_not_found"
+            elif isinstance(error, (ValueError, json.JSONDecodeError, KeyError, IndexError, TypeError)):
+                failure_code = "provider_invalid_response"
+            else:
+                failure_code = "provider_unavailable"
+            logger.exception(
+                "chatbot_provider_request_failed provider=%s model=%s status=%s "
+                "error_type=%s failure_code=%s",
+                self._config.provider,
+                self._config.model,
+                status if status is not None else "none",
+                type(error).__name__,
+                failure_code,
+            )
+            raise ProviderRequestError(
+                failure_code,
+                http_status=status,
+                error_type=type(error).__name__,
+            ) from error
 
     def _post(self, request: Request) -> bytes:
         """Perform the blocking HTTP request and cap the response body at 256 KB."""

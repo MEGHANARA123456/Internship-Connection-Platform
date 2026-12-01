@@ -1,16 +1,15 @@
 """Chatbot-only configuration. This module deliberately does not import app settings."""
 
+import logging
+import os
+import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from io import StringIO
-import logging
-import os
 from pathlib import Path
-import re
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
-
 
 logger = logging.getLogger("internsphere.chatbot")
 
@@ -53,25 +52,30 @@ DEFAULT_KB_PATH = Path(__file__).resolve().parents[2] / "kb"
 
 
 def _chatbot_dotenv() -> dict[str, str | None]:
-    """Load only chatbot-related entries from the project-root .env file."""
-    env_file = Path(".env")
-    if not env_file.is_file():
-        return {}
-    chatbot_lines = []
-    counts: Counter[str] = Counter()
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        match = re.match(r"\s*([A-Z][A-Z0-9_]*)\s*=", line)
-        if match and match.group(1) in CHATBOT_ENV_NAMES:
-            counts[match.group(1)] += 1
-            chatbot_lines.append(line)
-    duplicates = sorted(name for name, count in counts.items() if count > 1)
-    if duplicates:
-        logger.warning(
-            "chatbot_duplicate_environment_keys keys=%s",
-            ", ".join(duplicates),
-            extra={"chatbot_meta": {"keys": duplicates}},
-        )
-    return dotenv_values(stream=StringIO("\n".join(chatbot_lines)))
+    """Load chatbot settings from the root and runtime dotenv files, with runtime precedence."""
+    project_root = Path(__file__).resolve().parents[3]
+    env_files = tuple(dict.fromkeys((project_root / ".env", Path.cwd() / ".env")))
+    values: dict[str, str | None] = {}
+    for env_file in env_files:
+        if not env_file.is_file():
+            continue
+        chatbot_lines = []
+        counts: Counter[str] = Counter()
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"\s*([A-Z][A-Z0-9_]*)\s*=", line)
+            if match and match.group(1) in CHATBOT_ENV_NAMES:
+                counts[match.group(1)] += 1
+                chatbot_lines.append(line)
+        duplicates = sorted(name for name, count in counts.items() if count > 1)
+        if duplicates:
+            logger.warning(
+                "chatbot_duplicate_environment_keys file=%s keys=%s",
+                env_file.name,
+                ", ".join(duplicates),
+                extra={"chatbot_meta": {"keys": duplicates}},
+            )
+        values.update(dotenv_values(stream=StringIO("\n".join(chatbot_lines))))
+    return values
 
 
 @dataclass(frozen=True)

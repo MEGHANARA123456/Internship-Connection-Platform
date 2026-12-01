@@ -1,9 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
 from app.api.v1.dependencies import get_db
 from app.core.security import create_token
 from app.main import app
@@ -19,6 +16,109 @@ from app.models import (
     UserRole,
 )
 from app.models.base import Base
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+
+@pytest.mark.anyio
+async def test_admin_insights_includes_today_and_zero_fills_selected_window(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+
+    async def override_db():
+        async with sessions() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
+    india_timezone = timezone(timedelta(hours=5, minutes=30), "Asia/Kolkata")
+    now = datetime.now(india_timezone)
+    created_at = now.astimezone(timezone.utc)
+    async with sessions() as session:
+        admin = User(
+            email="analytics-window-admin@example.test",
+            password_hash="unused",
+            role=UserRole.ADMIN,
+            is_active=True,
+            is_verified=True,
+            created_at=created_at,
+        )
+        student = User(
+            email="analytics-window-student@example.test",
+            password_hash="unused",
+            role=UserRole.STUDENT,
+            created_at=created_at,
+        )
+        company = User(
+            email="analytics-window-company@example.test",
+            password_hash="unused",
+            role=UserRole.COMPANY,
+            created_at=created_at,
+        )
+        session.add_all((admin, student, company))
+        await session.flush()
+        internship = Internship(
+            company_id=company.id,
+            title="Analytics test internship",
+            description="Test",
+            location="Remote",
+            industry="Technology",
+            duration_months=3,
+            work_mode="REMOTE",
+            skills="Python",
+            deadline=now.date() + timedelta(days=30),
+            status="PUBLISHED",
+            created_at=created_at,
+        )
+        session.add(internship)
+        await session.flush()
+        session.add(
+            Application(
+                internship_id=internship.id,
+                student_id=student.id,
+                status="APPLIED",
+                created_at=created_at,
+            )
+        )
+        await session.commit()
+        token = create_token(
+            str(admin.id),
+            UserRole.ADMIN.value,
+            "access",
+            timedelta(minutes=30),
+        )
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            headers = {"Authorization": f"Bearer {token}"}
+            for days in (7, 30, 90):
+                response = await client.get(
+                    f"/api/v1/admin/insights?range={days}",
+                    headers=headers,
+                )
+                assert response.status_code == 200, response.text
+                charts = response.json()["charts"]
+                signups = charts["signups_over_time"]
+                applications = charts["admin_applications_over_time"]
+                assert len(signups) == len(applications) == days
+                assert signups[-1]["date"] == applications[-1]["date"] == now.date().isoformat()
+                assert signups[-1]["students"] == 1
+                assert signups[-1]["companies"] == 1
+                assert applications[-1]["count"] == 1
+                assert any(
+                    item["students"] == 0 and item["companies"] == 0
+                    for item in signups
+                )
+                assert any(item["count"] == 0 for item in applications)
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        await engine.dispose()
 
 
 @pytest.fixture

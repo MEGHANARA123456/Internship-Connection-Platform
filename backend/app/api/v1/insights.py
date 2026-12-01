@@ -1,9 +1,6 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from statistics import median
 from typing import Annotated, Any
-
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import case, func, select
 
 from app.api.v1.dependencies import DbSession, require_roles
 from app.models import (
@@ -20,12 +17,18 @@ from app.models import (
     User,
     UserRole,
 )
-from app.services.ai import compute_explicit_eligibility_fit, compute_match, get_student_resume_text
+from app.services.ai import (
+    compute_explicit_eligibility_fit,
+    compute_match,
+    get_student_resume_text,
+)
 from app.services.analytics_domains import normalize_domain_rows
 from app.services.application_funnel import cumulative_student_application_counts
 from app.services.audit import audit_action_label
 from app.services.company_metrics import company_metric_cards, get_company_metrics
 from app.services.reporting_ranges import reporting_range_cutoff
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import case, func, select
 
 router = APIRouter(tags=["analytics"])
 dashboard_user = Annotated[User, Depends(require_roles(UserRole.COMPANY, UserRole.ADMIN))]# type: ignore
@@ -42,6 +45,41 @@ SCREENED_STATUSES = {
 OFFER_STATUSES = {"SELECTED", "ACCEPTED"}
 ACTIVE_ROLE_STATUSES = {"PUBLISHED"}
 INTERVIEW_APPLICATION_STATUSES = {"INTERVIEW_SCHEDULED", "SELECTED", "ACCEPTED"}
+APP_TIMEZONE = timezone(timedelta(hours=5, minutes=30), "Asia/Kolkata")
+
+
+def _admin_date_window(
+    range_value: str,
+    *,
+    now: datetime | None = None,
+) -> tuple[date, date, datetime, datetime] | None:
+    """Return an inclusive local-date range and its UTC query boundaries."""
+    if range_value == "all":
+        return None
+    local_now = now or datetime.now(APP_TIMEZONE)
+    if local_now.tzinfo is None:
+        local_now = local_now.replace(tzinfo=APP_TIMEZONE)
+    else:
+        local_now = local_now.astimezone(APP_TIMEZONE)
+    today = local_now.date()
+    start_day = today - timedelta(days=int(range_value) - 1)
+    start_utc = datetime.combine(
+        start_day,
+        time.min,
+        tzinfo=APP_TIMEZONE,
+    ).astimezone(timezone.utc)
+    end_utc = datetime.combine(
+        today + timedelta(days=1),
+        time.min,
+        tzinfo=APP_TIMEZONE,
+    ).astimezone(timezone.utc)
+    return start_day, today, start_utc, end_utc
+
+
+def _local_bucket_date(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(APP_TIMEZONE).date().isoformat()
 
 
 def _scope(query: Any, user: User) -> Any:
@@ -832,9 +870,14 @@ async def admin_insights(
 ) -> dict[str, Any]:
     """Return global administrative aggregates for the authenticated administrator."""
     response.headers["Cache-Control"] = "no-store"
-    now = datetime.now(timezone.utc)
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    range_cutoff = reporting_range_cutoff(range_value)
+    now = datetime.now(APP_TIMEZONE)
+    month_start = datetime.combine(
+        now.date().replace(day=1),
+        time.min,
+        tzinfo=APP_TIMEZONE,
+    ).astimezone(timezone.utc)
+    range_window = _admin_date_window(range_value, now=now)
+    range_cutoff = range_window[2] if range_window else None
     current_month_users = select(func.count(User.id)).where(User.created_at >= month_start)
     total_signups = int(await db.scalar(current_month_users) or 0)
     student_signups = int(await db.scalar(
@@ -846,6 +889,7 @@ async def admin_insights(
     action_query = select(AuditLog.action, func.count(AuditLog.id))
     if range_cutoff is not None:
         action_query = action_query.where(AuditLog.created_at >= range_cutoff)
+        action_query = action_query.where(AuditLog.created_at < range_window[3])
     action_rows = (await db.execute(
         action_query
         .group_by(AuditLog.action)
@@ -862,23 +906,74 @@ async def admin_insights(
         select(func.count(Report.id)).where(Report.status == "OPEN")
     ) or 0)
 
-    signups_query = select(
-        func.date(User.created_at), User.role, func.count(User.id)
-    )
-    applications_query = select(
-        func.date(Application.created_at), func.count(Application.id)
-    )
-    if range_cutoff is not None:
-        signups_query = signups_query.where(User.created_at >= range_cutoff)
-        applications_query = applications_query.where(Application.created_at >= range_cutoff)
-    signups = (await db.execute(
-        signups_query.group_by(func.date(User.created_at), User.role)
-        .order_by(func.date(User.created_at), User.role)
-    )).all()
-    applications = (await db.execute(
-        applications_query.group_by(func.date(Application.created_at))
-        .order_by(func.date(Application.created_at))
-    )).all()
+    if range_window:
+        start_day, end_day, start_utc, end_utc = range_window
+        signup_buckets = {
+            (start_day + timedelta(days=offset)).isoformat(): {
+                "students": 0,
+                "companies": 0,
+            }
+            for offset in range((end_day - start_day).days + 1)
+        }
+        application_buckets = {
+            day: 0 for day in signup_buckets
+        }
+        signups = (await db.execute(
+            select(User.created_at, User.role).where(
+                User.created_at >= start_utc,
+                User.created_at < end_utc,
+                User.role.in_((UserRole.STUDENT, UserRole.COMPANY)),
+            )
+        )).all()
+        for created_at, role in signups:
+            day = _local_bucket_date(created_at)
+            if day in signup_buckets:
+                role_name = role.value if isinstance(role, UserRole) else str(role)
+                bucket_name = (
+                    "students" if role_name == UserRole.STUDENT.value else "companies"
+                )
+                signup_buckets[day][bucket_name] += 1
+        applications = (await db.execute(
+            select(Application.created_at).where(
+                Application.created_at >= start_utc,
+                Application.created_at < end_utc,
+            )
+        )).all()
+        for (created_at,) in applications:
+            day = _local_bucket_date(created_at)
+            if day in application_buckets:
+                application_buckets[day] += 1
+    else:
+        signups_query = select(
+            func.date(User.created_at), User.role, func.count(User.id)
+        )
+        signups = (await db.execute(
+            signups_query
+            .group_by(func.date(User.created_at), User.role)
+            .order_by(func.date(User.created_at), User.role)
+        )).all()
+        applications_query = select(
+            func.date(Application.created_at), func.count(Application.id)
+        )
+        applications = (await db.execute(
+            applications_query
+            .group_by(func.date(Application.created_at))
+            .order_by(func.date(Application.created_at))
+        )).all()
+        signup_buckets = {}
+        for day, role, count in signups:
+            bucket = signup_buckets.setdefault(
+                str(day),
+                {"students": 0, "companies": 0},
+            )
+            role_name = role.value if isinstance(role, UserRole) else str(role)
+            if role_name == UserRole.STUDENT.value:
+                bucket["students"] = int(count)
+            elif role_name == UserRole.COMPANY.value:
+                bucket["companies"] = int(count)
+        application_buckets = {
+            str(day): int(count) for day, count in applications
+        }
     internship_status_rows = (await db.execute(
         select(Internship.status, func.count(Internship.id)).group_by(Internship.status)
     )).all()
@@ -891,23 +986,15 @@ async def admin_insights(
         .group_by(Internship.industry)
         .order_by(func.count(Internship.id).desc(), Internship.industry)
     )).all()
-    signup_buckets: dict[str, dict[str, int]] = {}
-    for day, role, count in signups:
-        bucket = signup_buckets.setdefault(str(day), {"students": 0, "companies": 0})
-        role_name = role.value if isinstance(role, UserRole) else str(role)
-        if role_name == UserRole.STUDENT.value:# type: ignore
-            bucket["students"] = int(count)
-        elif role_name == UserRole.COMPANY.value:# type: ignore
-            bucket["companies"] = int(count)
     return {
         "role": "admin",
         "range": range_value,
         "sample_size": total_signups,
         "period_label": now.strftime("This month (%b %Y)"),
         "kpis": {
-            "users_signed_up": {"value": total_signups, "sample_size": total_signups, "definition": "All user accounts created since the start of the current UTC month."},
-            "student_signups": {"value": student_signups, "sample_size": student_signups, "definition": "Student accounts created since the start of the current UTC month."},
-            "company_signups": {"value": company_signups, "sample_size": company_signups, "definition": "Company accounts created since the start of the current UTC month."},
+            "users_signed_up": {"value": total_signups, "sample_size": total_signups, "definition": "All user accounts created since the start of the current month in Asia/Kolkata."},
+            "student_signups": {"value": student_signups, "sample_size": student_signups, "definition": "Student accounts created since the start of the current month in Asia/Kolkata."},
+            "company_signups": {"value": company_signups, "sample_size": company_signups, "definition": "Company accounts created since the start of the current month in Asia/Kolkata."},
             "admin_actions": {"value": total_actions, "sample_size": total_actions, "definition": "Audit log records created in the selected reporting range."},
             "pending_verifications": {"value": pending_verifications, "sample_size": pending_verifications, "definition": "Company profiles currently awaiting verification."},
             "job_queue": {"value": pending_jobs, "sample_size": pending_jobs, "definition": "Internships currently awaiting moderation."},
@@ -915,7 +1002,10 @@ async def admin_insights(
         },
         "charts": {
             "signups_over_time": [{"name": day, "date": day, **counts} for day, counts in sorted(signup_buckets.items())],
-            "admin_applications_over_time": [{"name": str(day), "date": str(day), "count": int(count)} for day, count in applications],
+            "admin_applications_over_time": [
+                {"name": day, "date": day, "count": count}
+                for day, count in sorted(application_buckets.items())
+            ],
             "internships_by_status": [{"name": str(status).replace("_", " ").title(), "count": int(count)} for status, count in internship_status_rows],
             "admin_actions_by_type": [
                 {"name": audit_action_label(str(action)), "count": int(count), "action": str(action)}

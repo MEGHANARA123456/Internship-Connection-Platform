@@ -6,8 +6,6 @@ recording content.
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-
 from app.api.v1.dependencies import DbSession, require_roles
 from app.models import User, UserRole
 from app.schemas.interview_admin import (
@@ -18,6 +16,10 @@ from app.schemas.interview_admin import (
     MockTestUpdate,
     QuestionCreate,
     QuestionUpdate,
+)
+from app.services.interview_llm import (
+    get_interview_provider_diagnostics,
+    get_interview_provider_status,
 )
 from app.services.interview_studio_admin import (
     InterviewAdminError,
@@ -40,7 +42,7 @@ from app.services.interview_studio_admin import (
     update_settings,
     update_test,
 )
-from app.services.interview_llm import get_interview_provider_status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 
 router = APIRouter(
     prefix="/admin/interview-studio",
@@ -202,6 +204,11 @@ async def get_interview_llm_status() -> dict[str, bool | str | int | None]:
     return await get_interview_provider_status()
 
 
+@router.get("/provider-diagnostics")
+async def diagnose_interview_llm_providers() -> dict[str, list[dict[str, str]]]:
+    return await get_interview_provider_diagnostics()
+
+
 @router.patch("/settings")
 async def patch_interview_settings(
     payload: InterviewStudioSettingsUpdate,
@@ -220,8 +227,34 @@ async def get_interview_analytics(
 
 
 @router.get("/failures")
-async def get_interview_failures(db: DbSession) -> dict[str, Any]:
-    return await get_failure_monitor(db)
+async def get_interview_failures(
+    db: DbSession,
+    days: int = Query(default=30, ge=7, le=90),
+    provider: str | None = Query(default=None, max_length=80),
+    error_category: str | None = Query(default=None, max_length=32),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    if days not in {7, 30, 90}:
+        raise HTTPException(422, "Period must be 7, 30, or 90 days")
+    if error_category not in {
+        None,
+        "missing_key",
+        "quota",
+        "timeout",
+        "bad_model",
+        "invalid_response",
+        "other",
+    }:
+        raise HTTPException(422, "Unknown provider error category")
+    return await get_failure_monitor(
+        db,
+        days=days,
+        provider=provider,
+        error_category=error_category,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post("/failures/retry", status_code=status.HTTP_202_ACCEPTED)

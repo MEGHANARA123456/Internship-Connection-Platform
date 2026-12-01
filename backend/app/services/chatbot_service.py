@@ -17,6 +17,7 @@ from ..chatbot.chatbot_config import (
     ChatbotConfig,
     fallback_provider_configured,
     load_config,
+    provider_name,
 )
 from ..chatbot.guardrails import (
     _output_safety_failure,
@@ -27,6 +28,7 @@ from ..chatbot.guardrails import (
     output_is_safe,
     requests_credential_value,
 )
+from ..chatbot.provider_budget import ProviderBudget
 from ..chatbot.providers import create_answer_provider
 from ..chatbot.providers.base import (
     AnswerProvider,
@@ -35,8 +37,7 @@ from ..chatbot.providers.base import (
     ProviderPayload,
     ProviderResult,
 )
-from ..chatbot.provider_budget import ProviderBudget
-from ..chatbot.providers.llm_http import ProviderRateLimitError
+from ..chatbot.providers.llm_http import ProviderRateLimitError, ProviderRequestError
 from ..chatbot.providers.retrieval_only import RetrievalOnlyProvider
 from ..chatbot.rag.retriever import HybridRetriever
 from ..chatbot.redaction import contains_secret, redact
@@ -49,6 +50,7 @@ from ..chatbot.scope import (
     is_how_to_question,
 )
 from ..models import ChatbotLowConfidenceLog
+from .ai_usage import record_ai_usage_event
 from .audit import AuditEventSummary
 
 logger = logging.getLogger("internsphere.chatbot")
@@ -161,6 +163,13 @@ class ProviderBudgetExceeded(RuntimeError):
     def __init__(self, reason: str, retry_after: int | None):
         super().__init__("Chatbot provider budget is unavailable.")
         self.reason = reason
+        self.retry_after = retry_after
+
+
+class ChatbotProviderFailure(RuntimeError):
+    def __init__(self, failure_code: str, retry_after: int | None = None):
+        super().__init__(failure_code)
+        self.failure_code = failure_code
         self.retry_after = retry_after
 
 
@@ -1053,6 +1062,7 @@ class ChatbotService:
         retriever: BM25Retriever | None = None,
         provider: AnswerProvider | None = None,
         fallback_provider: AnswerProvider | None = None,
+        enable_configured_fallbacks: bool = False,
         now=time.monotonic,
     ):
         """Configure retrieval and answer providers, accepting injected dependencies for deterministic use."""
@@ -1064,18 +1074,50 @@ class ChatbotService:
             if self.config.mode == "llm"
             else RetrievalOnlyProvider()
         )
-        fallback_config = replace(
-            self.config,
-            provider="openai-compatible",
-            base_url=self.config.fallback_base_url,
-            api_key=self.config.fallback_api_key,
-            model=self.config.fallback_model,
-            router_model=self.config.fallback_model,
+        fallback_configs: list[ChatbotConfig] = []
+        if self.config.mode == "llm" and fallback_provider_configured(self.config):
+            fallback_configs.append(replace(
+                self.config,
+                provider="openai-compatible",
+                base_url=self.config.fallback_base_url,
+                api_key=self.config.fallback_api_key,
+                model=self.config.fallback_model,
+                router_model=self.config.fallback_model,
+            ))
+        if enable_configured_fallbacks and self.config.mode == "llm":
+            from app.core.config import get_settings
+            from app.services.interview_llm import InterviewLLMProvider
+
+            for candidate in InterviewLLMProvider(get_settings()).provider_configs:
+                if not candidate.api_key.strip() or not candidate.model.strip():
+                    continue
+                if (
+                    candidate.base_url.rstrip("/") == self.config.base_url.rstrip("/")
+                    and candidate.model == self.config.model
+                ):
+                    continue
+                candidate_config = replace(
+                    self.config,
+                    provider="openai-compatible",
+                    base_url=candidate.base_url,
+                    api_key=candidate.api_key,
+                    model=candidate.model,
+                    router_model=candidate.model,
+                )
+                if not any(
+                    existing.base_url.rstrip("/") == candidate_config.base_url.rstrip("/")
+                    and existing.model == candidate_config.model
+                    for existing in fallback_configs
+                ):
+                    fallback_configs.append(candidate_config)
+        self.fallback_providers = []
+        if fallback_provider is not None:
+            self.fallback_providers.append(fallback_provider)
+        self.fallback_providers.extend(
+            create_answer_provider(candidate) for candidate in fallback_configs
         )
-        self.fallback_provider = fallback_provider or (
-            create_answer_provider(fallback_config)
-            if self.config.mode == "llm" and fallback_provider_configured(self.config)
-            else None
+        self.fallback_provider = (
+            self.fallback_providers[0] if self.fallback_providers else None
         )
         self.vector_available = self.config.uses_vector
         self._now = now
@@ -1089,7 +1131,7 @@ class ChatbotService:
             requests_per_day=self.config.requests_per_day,
             now=now,
         )
-        self.fallback_provider_budget = (
+        self.fallback_provider_budgets = [
             ProviderBudget(
                 tokens_per_minute=self.config.tokens_per_minute,
                 tokens_per_day=self.config.tokens_per_day,
@@ -1097,7 +1139,11 @@ class ChatbotService:
                 requests_per_day=self.config.requests_per_day,
                 now=now,
             )
-            if self.fallback_provider is not None
+            for _ in self.fallback_providers
+        ]
+        self.fallback_provider_budget = (
+            self.fallback_provider_budgets[0]
+            if self.fallback_provider_budgets
             else None
         )
 
@@ -1434,6 +1480,7 @@ class ChatbotService:
                 page,
                 passages,
                 budget_key,
+                db=db,
             )
             answer_path = "fallback" if provider_fallback else "llm"
             if needs_clarification:
@@ -1601,6 +1648,7 @@ class ChatbotService:
         page: str,
         passages: list[Passage],
         budget_key: str = "anonymous",
+        db: AsyncSession | None = None,
     ) -> tuple[
         str,
         tuple[tuple[str, str, str], ...],
@@ -1646,7 +1694,7 @@ class ChatbotService:
             try:
                 result = await provider.rewrite(payload)
                 if not isinstance(result, ProviderResult):
-                    raise ValueError("Provider response has an invalid result type.")
+                    raise TypeError("Provider response has an invalid result type.")
             except (
                 OSError,
                 RuntimeError,
@@ -1740,18 +1788,49 @@ class ChatbotService:
             )
             return result.answer.strip(), sources, _links_for(passages, role), None
 
+        def provider_identity(candidate: AnswerProvider) -> tuple[str, str]:
+            candidate_config = getattr(candidate, "_config", None)
+            if isinstance(candidate_config, ChatbotConfig):
+                return provider_name(candidate_config), candidate_config.model
+            return type(candidate).__name__, "unknown"
+
+        def record_provider_event(
+            candidate: AnswerProvider,
+            status: str,
+            started_at: float,
+            error_code: str | None = None,
+            http_status: int | None = None,
+        ) -> None:
+            if db is None:
+                return
+            provider_label, model_label = provider_identity(candidate)
+            record_ai_usage_event(
+                db,
+                feature="chatbot",
+                status=status,
+                duration_ms=round((time.perf_counter() - started_at) * 1000),
+                provider=provider_label,
+                model=model_label,
+                error_code=error_code,
+                http_status=http_status,
+            )
+
         primary_reason: str
         primary_retry_after: int | None = None
+        request_started = time.perf_counter()
+        failed_http_status: int | None = None
         try:
             answer, sources, links, clarification = validate_result(
                 await request_from_provider(self.provider, self.provider_budget, "primary")
             )
+            record_provider_event(self.provider, "SUCCEEDED", request_started)
             self.last_provider_fallback_reason = None
             return answer, sources, links, False, clarification, None, None
         except ProviderRateLimitError as error:
             self.provider_budget.note_rate_limit(error.retry_after)
             primary_reason = "provider_rate_limited"
             primary_retry_after = error.retry_after
+            failed_http_status = 429
             logger.warning(
                 "chatbot_provider_rate_limited retry_after=%d",
                 error.retry_after,
@@ -1760,56 +1839,117 @@ class ChatbotService:
         except ProviderBudgetExceeded as error:
             primary_reason = error.reason
             primary_retry_after = error.retry_after
-        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError):
-            primary_reason = "provider_unavailable"
+        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError) as error:
+            primary_reason = (
+                error.failure_code
+                if isinstance(error, ProviderRequestError)
+                else "provider_invalid_response"
+                if isinstance(error, (ValueError, TypeError))
+                else "provider_unavailable"
+            )
+            failed_http_status = (
+                error.http_status if isinstance(error, ProviderRequestError) else None
+            )
+            primary_provider, primary_model = provider_identity(self.provider)
             logger.warning(
-                "chatbot_provider_fallback reason=provider_unavailable",
-                extra={"chatbot_meta": {"reason": "provider_unavailable"}},
+                "chatbot_provider_fallback provider=%s model=%s reason=%s error_type=%s status=%s",
+                primary_provider,
+                primary_model,
+                primary_reason,
+                type(error).__name__,
+                (
+                    error.http_status
+                    if isinstance(error, ProviderRequestError)
+                    and error.http_status is not None
+                    else "none"
+                ),
+                extra={
+                    "chatbot_meta": {
+                        "reason": primary_reason,
+                        "error_type": type(error).__name__,
+                    }
+                },
             )
 
-        fallback_retry_after: int | None = None
-        if self.fallback_provider is not None and self.fallback_provider_budget is not None:
-            self.metrics["provider_fallback_attempts"] += 1
-            try:
-                answer, sources, links, clarification = validate_result(
-                    await request_from_provider(
-                        self.fallback_provider,
-                        self.fallback_provider_budget,
-                        "fallback",
+        retry_afters = [primary_retry_after] if primary_retry_after else []
+        last_reason = primary_reason
+        failed_provider = self.provider
+        if self.fallback_providers:
+            for index, (candidate, budget) in enumerate(
+                zip(self.fallback_providers, self.fallback_provider_budgets),
+                start=1,
+            ):
+                self.metrics["provider_fallback_attempts"] += 1
+                failed_provider = candidate
+                try:
+                    answer, sources, links, clarification = validate_result(
+                        await request_from_provider(
+                            candidate,
+                            budget,
+                            f"fallback_{index}",
+                        )
                     )
-                )
-                self.metrics["provider_fallback_successes"] += 1
-                self.last_provider_fallback_reason = primary_reason
-                return answer, sources, links, False, clarification, primary_reason, None
-            except ProviderRateLimitError as error:
-                self.fallback_provider_budget.note_rate_limit(error.retry_after)
-                fallback_retry_after = error.retry_after
-            except ProviderBudgetExceeded as error:
-                fallback_retry_after = error.retry_after
-            except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError):
-                pass
+                    record_provider_event(candidate, "SUCCEEDED", request_started)
+                    self.metrics["provider_fallback_successes"] += 1
+                    self.last_provider_fallback_reason = primary_reason
+                    return answer, sources, links, False, clarification, primary_reason, None
+                except ProviderRateLimitError as error:
+                    budget.note_rate_limit(error.retry_after)
+                    last_reason = "provider_rate_limited"
+                    failed_http_status = 429
+                    retry_afters.append(error.retry_after)
+                except ProviderBudgetExceeded as error:
+                    last_reason = error.reason
+                    failed_http_status = None
+                    if error.retry_after:
+                        retry_afters.append(error.retry_after)
+                except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError) as error:
+                    last_reason = (
+                        error.failure_code
+                        if isinstance(error, ProviderRequestError)
+                        else "provider_invalid_response"
+                        if isinstance(error, (ValueError, TypeError))
+                        else "provider_unavailable"
+                    )
+                    failed_http_status = (
+                        error.http_status
+                        if isinstance(error, ProviderRequestError)
+                        else None
+                    )
+                    candidate_name, candidate_model = provider_identity(candidate)
+                    logger.warning(
+                        "chatbot_provider_fallback_failed provider=%s model=%s "
+                        "reason=%s error_type=%s status=%s",
+                        candidate_name,
+                        candidate_model,
+                        last_reason,
+                        type(error).__name__,
+                        (
+                            error.http_status
+                            if isinstance(error, ProviderRequestError)
+                            and error.http_status is not None
+                            else "none"
+                        ),
+                        extra={
+                            "chatbot_meta": {
+                                "reason": last_reason,
+                                "error_type": type(error).__name__,
+                            }
+                        },
+                    )
             self.metrics["provider_fallback_failures"] += 1
-            reason = "provider_fallback_failed"
-            logger.warning(
-                "chatbot_provider_fallback_failed",
-                extra={"chatbot_meta": {"reason": reason}},
-            )
-            retry_after = max(
-                (value for value in (primary_retry_after, fallback_retry_after) if value),
-                default=None,
-            )
+            retry_after = max(retry_afters, default=None)
+            reason = last_reason
         else:
             reason = primary_reason
             retry_after = primary_retry_after
 
         self.last_provider_fallback_reason = reason
-        fallback_answer = _truncate_answer(_render_retrieval_answer(passages))
-        return (
-            fallback_answer or NO_EVIDENCE_ANSWER,
-            _sources_for(passages, role),
-            _links_for(passages, role),
-            True,
-            None,
+        record_provider_event(
+            failed_provider,
+            "FAILED",
+            request_started,
             reason,
-            retry_after,
+            failed_http_status,
         )
+        raise ChatbotProviderFailure(reason, retry_after)

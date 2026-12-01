@@ -5,18 +5,13 @@ import io
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, func, or_, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
-from pydantic import ValidationError
-
 from app.core.config import get_settings
 from app.models import (
-    InterviewEvaluation,
     InterviewAnswer,
-    InterviewQuestionBank,
-    InterviewQuestion,
+    InterviewEvaluation,
     InterviewProctoringEvent,
+    InterviewQuestion,
+    InterviewQuestionBank,
     InterviewRecording,
     InterviewReport,
     InterviewSession,
@@ -38,6 +33,10 @@ from app.schemas.interview_admin import (
     QuestionUpdate,
 )
 from app.services.interview_studio import InterviewStudioError
+from pydantic import ValidationError
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _QUESTION_CSV_COLUMNS = {"seed_key", "category", "prompt", "hint", "rubric"}
 _QUESTION_CATEGORIES = {"HR", "TECHNICAL"}
@@ -122,8 +121,6 @@ async def list_questions(
     offset: int = 0,
 ) -> dict[str, Any]:
     statement = select(InterviewQuestionBank)
-    if category:
-        statement = statement.where(InterviewQuestionBank.category == category)
     if active is not None:
         statement = statement.where(InterviewQuestionBank.active.is_(active))
         if active:
@@ -136,10 +133,27 @@ async def list_questions(
             InterviewQuestionBank.prompt.ilike(term)
             | InterviewQuestionBank.seed_key.ilike(term)
         )
-    rows = (await db.execute(statement.order_by(InterviewQuestionBank.id.desc()))).scalars().all()
+    count_statement = statement
+    if category:
+        statement = statement.where(InterviewQuestionBank.category == category)
+    rows = (
+        await db.execute(statement.order_by(InterviewQuestionBank.id.desc()))
+    ).scalars().all()
+    count_rows = rows
+    if category:
+        count_rows = (
+            await db.execute(
+                count_statement.order_by(InterviewQuestionBank.id.desc())
+            )
+        ).scalars().all()
     if review_status:
         rows = [
             row for row in rows
+            if (row.source_metadata or {}).get("status", "DRAFT-for-review")
+            == review_status
+        ]
+        count_rows = [
+            row for row in count_rows
             if (row.source_metadata or {}).get("status", "DRAFT-for-review")
             == review_status
         ]
@@ -148,7 +162,7 @@ async def list_questions(
     counts = {
         category_name: sum(
             row.category == category_name
-            for row in rows
+            for row in count_rows
         )
         for category_name in ("HR", "TECHNICAL")
     }
@@ -945,99 +959,172 @@ async def get_analytics(db: AsyncSession, days: int = 30) -> dict[str, Any]:
     }
 
 
-async def get_failure_monitor(db: AsyncSession) -> dict[str, Any]:
-    evaluations = (
+def _usage_error_category():
+    error_code = func.lower(func.coalesce(InterviewStudioUsageEvent.error_code, ""))
+    return case(
+        (
+            error_code.in_(
+                (
+                    "provider_not_configured",
+                    "provider_api_key_missing",
+                    "resume_parser_not_configured",
+                    "missing_key",
+                )
+            ),
+            "missing_key",
+        ),
+        (
+            error_code.like("%quota%")
+            | error_code.like("%rate_limit%")
+            | error_code.like("%rate_limited%"),
+            "quota",
+        ),
+        (error_code.like("%timeout%"), "timeout"),
+        (
+            error_code.like("%model_not_found%")
+            | error_code.like("%bad_model%"),
+            "bad_model",
+        ),
+        (
+            error_code.like("%invalid_response%")
+            | error_code.like("%invalid_model_output%"),
+            "invalid_response",
+        ),
+        else_="other",
+    )
+
+
+def _usage_safe_message(category: str) -> str:
+    return {
+        "missing_key": "Provider credentials are not configured.",
+        "quota": "Provider quota or rate limit was reached.",
+        "timeout": "The provider request timed out.",
+        "bad_model": "The configured provider model was not found.",
+        "invalid_response": "The provider returned an invalid response.",
+        "other": "The provider request failed.",
+    }.get(category, "The provider request failed.")
+
+
+async def get_failure_monitor(
+    db: AsyncSession,
+    *,
+    days: int = 30,
+    provider: str | None = None,
+    error_category: str | None = None,
+    limit: int = 25,
+    offset: int = 0,
+) -> dict[str, Any]:
+    cutoff = _now() - timedelta(days=days)
+    period_clause = (
+        InterviewStudioUsageEvent.event_type == "LLM",
+        InterviewStudioUsageEvent.created_at >= cutoff,
+    )
+    category_expr = _usage_error_category()
+    summary = (
         await db.execute(
             select(
-                InterviewEvaluation.failure_code,
-                func.count(InterviewEvaluation.id),
-            )
-            .where(InterviewEvaluation.status == "FAILED")
-            .group_by(InterviewEvaluation.failure_code)
-        )
-    ).all()
-    reports = (
-        await db.execute(
-            select(InterviewReport.failure_code, func.count(InterviewReport.id))
-            .where(InterviewReport.status == "FAILED")
-            .group_by(InterviewReport.failure_code)
-        )
-    ).all()
-    usage = (
-        await db.execute(
-            select(
-                InterviewStudioUsageEvent.event_type,
-                func.coalesce(
-                    InterviewStudioUsageEvent.provider_name,
-                    InterviewStudioUsageEvent.event_type,
-                ),
-                InterviewStudioUsageEvent.error_code,
                 func.count(InterviewStudioUsageEvent.id),
-            )
-            .where(InterviewStudioUsageEvent.status == "FAILED")
-            .group_by(
-                InterviewStudioUsageEvent.event_type,
-                func.coalesce(
-                    InterviewStudioUsageEvent.provider_name,
-                    InterviewStudioUsageEvent.event_type,
+                func.sum(case((InterviewStudioUsageEvent.status == "SUCCEEDED", 1), else_=0)),
+                func.sum(case((InterviewStudioUsageEvent.status == "FAILED", 1), else_=0)),
+                func.avg(InterviewStudioUsageEvent.duration_ms),
+                func.sum(
+                    case(
+                        (
+                            (InterviewStudioUsageEvent.status == "FAILED")
+                            & (InterviewStudioUsageEvent.feature_name == "interview"),
+                            1,
+                        ),
+                        else_=0,
+                    )
                 ),
-                InterviewStudioUsageEvent.error_code,
-            )
+            ).where(*period_clause)
         )
-    ).all()
-    recent_failures = (
+    ).one()
+    total, succeeded, failed, average_ms, interview_failures = summary
+
+    providers = (
         await db.execute(
             select(
-                InterviewStudioUsageEvent.event_type,
                 InterviewStudioUsageEvent.provider_name,
-                InterviewStudioUsageEvent.session_id,
-                InterviewStudioUsageEvent.answer_id,
-                InterviewStudioUsageEvent.http_status,
-                InterviewStudioUsageEvent.error_code,
+                func.count(InterviewStudioUsageEvent.id),
+                func.sum(case((InterviewStudioUsageEvent.status == "SUCCEEDED", 1), else_=0)),
+                func.sum(case((InterviewStudioUsageEvent.status == "FAILED", 1), else_=0)),
+            )
+            .where(*period_clause)
+            .group_by(InterviewStudioUsageEvent.provider_name)
+            .order_by(func.count(InterviewStudioUsageEvent.id).desc())
+        )
+    ).all()
+
+    failures_clause = [
+        *period_clause,
+        InterviewStudioUsageEvent.status == "FAILED",
+    ]
+    if provider:
+        failures_clause.append(InterviewStudioUsageEvent.provider_name == provider)
+    if error_category:
+        failures_clause.append(category_expr == error_category)
+    filtered_total = int(
+        await db.scalar(
+            select(func.count(InterviewStudioUsageEvent.id)).where(*failures_clause)
+        )
+        or 0
+    )
+    rows = (
+        await db.execute(
+            select(
+                InterviewStudioUsageEvent.feature_name,
+                InterviewStudioUsageEvent.provider_name,
+                InterviewStudioUsageEvent.model_name,
+                category_expr.label("error_category"),
                 InterviewStudioUsageEvent.created_at,
             )
-            .where(
-                InterviewStudioUsageEvent.status == "FAILED",
-                InterviewStudioUsageEvent.event_type.in_(("LLM", "VIDEO_STORAGE")),
-            )
+            .where(*failures_clause)
             .order_by(
                 InterviewStudioUsageEvent.created_at.desc(),
                 InterviewStudioUsageEvent.id.desc(),
             )
-            .limit(50)
+            .limit(min(max(limit, 1), 100))
+            .offset(max(offset, 0))
         )
     ).all()
+    succeeded_count = int(succeeded or 0)
+    failed_count = int(failed or 0)
     return {
-        "evaluations": [
-            {"code": code or "evaluation_failed", "count": int(count)}
-            for code, count in evaluations
-        ],
-        "reports": [
-            {"code": code or "evaluation_failed", "count": int(count)}
-            for code, count in reports
-        ],
-        "provider_failures": [
+        "period_days": days,
+        "summary": {
+            "total_sessions": int(total or 0),
+            "successful": succeeded_count,
+            "failed": failed_count,
+            "failure_rate": round(failed_count / int(total), 4) if total else 0,
+            "average_response_ms": round(float(average_ms or 0)),
+            "interview_failures": int(interview_failures or 0),
+        },
+        "provider_breakdown": [
             {
-                "area": "Storage" if event_type == "VIDEO_STORAGE" else "Provider",
-                "provider": provider,
-                "code": code or "provider_failed",
-                "count": int(count),
+                "provider": provider_name or "unknown",
+                "total": int(count),
+                "successful": int(success_count or 0),
+                "failed": int(failure_count or 0),
             }
-            for event_type, provider, code, count in usage
+            for provider_name, count, success_count, failure_count in providers
         ],
-        "recent_failures": [
+        "failures": [
             {
-                "area": "Storage" if event_type == "VIDEO_STORAGE" else "Provider",
-                "provider": provider or "unknown",
-                "attempt_id": session_id,
-                "answer_id": answer_id,
-                "status_code": http_status,
-                "error_type": error_code or "provider_failed",
-                "created_at": created_at,
+                "time": created_at,
+                "feature": feature if feature in {"interview", "chatbot", "resume"} else "interview",
+                "provider": provider_name or "unknown",
+                "model": model_name or "unknown",
+                "error_category": category,
+                "message": _usage_safe_message(category),
             }
-            for event_type, provider, session_id, answer_id, http_status, error_code, created_at
-            in recent_failures
+            for feature, provider_name, model_name, category, created_at in rows
         ],
+        "pagination": {
+            "limit": min(max(limit, 1), 100),
+            "offset": max(offset, 0),
+            "total": filtered_total,
+        },
     }
 
 

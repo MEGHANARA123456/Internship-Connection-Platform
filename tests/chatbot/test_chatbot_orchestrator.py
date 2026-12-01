@@ -13,6 +13,11 @@ from app.chatbot.tools.read_only import TOOL_ROLES, ToolResult, execute_read_too
 from app.models import Application, CompanyProfile, Internship, StudentProfile, User, UserRole
 
 
+class CommitOnlyDb:
+    async def commit(self) -> None:
+        return None
+
+
 @pytest.mark.parametrize(
     ("message", "role", "category", "tool"),
     [
@@ -309,7 +314,7 @@ async def test_frontend_request_payload_is_accepted_for_each_role(
         ChatbotConfig(enabled=True, mode="retrieval"),
     )
     app.dependency_overrides[get_current_user_optional] = lambda: user
-    app.dependency_overrides[get_db] = lambda: object()
+    app.dependency_overrides[get_db] = CommitOnlyDb
     payload = {
         "message": message,
         "history": [
@@ -1268,7 +1273,7 @@ async def test_role_multi_turn_endpoint_answers_do_not_repeat(
         ChatbotService(config=ChatbotConfig(enabled=True, mode="retrieval")),
     )
     app.dependency_overrides[get_current_user_optional] = lambda: user
-    app.dependency_overrides[get_db] = lambda: object()
+    app.dependency_overrides[get_db] = CommitOnlyDb
     history = []
     answers = []
     try:
@@ -1328,7 +1333,7 @@ async def test_student_endpoint_followup_and_interviews_selects_interview_tool(m
     )
     monkeypatch.setattr(chatbot_router, "execute_read_tool", execute)
     app.dependency_overrides[get_current_user_optional] = lambda: student
-    app.dependency_overrides[get_db] = lambda: object()
+    app.dependency_overrides[get_db] = CommitOnlyDb
     history = []
     try:
         async with AsyncClient(
