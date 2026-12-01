@@ -29,6 +29,8 @@
 !/backend/kb/admin-account-suspension.md
 !/docs
 !/docs/DEPLOYMENT.md
+!/docs/AI_INTERVIEW_STUDIO.md
+!/docs/RESUME_PROFILE_PARSING.md
 
 # Python
 __pycache__/
@@ -91,3 +93,14 @@ backup.dump
 backend/storage/
 
 pytest_result.txt
+
+# Test files and folders
+tests/
+**/tests/
+**/*.test.ts
+**/*.test.tsx
+**/*.spec.ts
+**/*.spec.tsx
+
+# Logs
+*.log
