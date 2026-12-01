@@ -34,6 +34,22 @@ def _limited_app() -> FastAPI:
     async def interview_audio() -> dict[str, str]:
         return {"status": "ok"}
 
+    @application.post("/api/v1/interviews/sessions/1/recordings/1/chunks")
+    async def interview_video_chunk() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @application.post("/api/v1/interviews/sessions/1/answers")
+    async def interview_answer() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @application.post("/api/v1/interviews/sessions/1/complete")
+    async def complete_interview() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @application.post("/api/v1/interviews/sessions/1/evaluation/retry")
+    async def retry_interview_evaluation() -> dict[str, str]:
+        return {"status": "ok"}
+
     return application
 
 
@@ -143,6 +159,41 @@ async def test_interview_audio_rate_limit_uses_per_student_buckets(monkeypatch: 
     assert first_b.status_code == 200
     assert second_a.status_code == 429
     assert int(second_a.headers["retry-after"]) >= 1
+    get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_studio_ai_and_upload_routes_have_per_user_limits_and_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "1")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    monkeypatch.setenv("INTERVIEW_STT_REQUESTS_PER_MINUTE", "1")
+    get_settings.cache_clear()
+    app = _limited_app()
+    token_a = create_token("601", "STUDENT", "access", timedelta(minutes=5))
+    token_b = create_token("602", "STUDENT", "access", timedelta(minutes=5))
+    paths = (
+        "/api/v1/interviews/sessions/1/audio",
+        "/api/v1/interviews/sessions/1/recordings/1/chunks",
+        "/api/v1/interviews/sessions/1/answers",
+        "/api/v1/interviews/sessions/1/complete",
+        "/api/v1/interviews/sessions/1/evaluation/retry",
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app, client=("203.0.113.16", 4567)),
+        base_url="http://rate-limit-test",
+    ) as client:
+        for path in paths:
+            first_a = await client.post(path, headers={"Authorization": f"Bearer {token_a}"})
+            first_b = await client.post(path, headers={"Authorization": f"Bearer {token_b}"})
+            second_a = await client.post(path, headers={"Authorization": f"Bearer {token_a}"})
+            assert first_a.status_code == 200
+            assert first_b.status_code == 200
+            assert second_a.status_code == 429
+            assert int(second_a.headers["retry-after"]) >= 1
+
     get_settings.cache_clear()
 
 

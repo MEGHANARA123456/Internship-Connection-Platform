@@ -15,6 +15,9 @@ from pydantic import (
 InterviewCategory = Literal["HR", "TECHNICAL"]
 InterviewDifficulty = Literal["INTERMEDIATE"]
 InterviewSessionType = Literal["PRACTICE", "ASSESSMENT"]
+PracticeInterviewType = InterviewCategory
+LegacyPracticeInterviewType = Literal["BEHAVIORAL", "MIXED"]
+PracticeLevel = Literal["INTERN", "ENTRY", "JUNIOR", "MID", "SENIOR"]
 InterviewStatus = Literal[
     "CREATED",
     "IN_PROGRESS",
@@ -24,20 +27,74 @@ InterviewStatus = Literal[
     "EXPIRED",
     "TERMINATED",
 ]
+
+_PRIYA_REPLY_FORBIDDEN = re.compile(
+    r"\b(?:score|scores|scored|rating|ratings|verdict|hire|hiring|borderline|"
+    r"needs improvement|as an ai|i am an ai|i'm an ai|as a language model|"
+    r"language model|chatbot|chatgpt|virtual assistant|"
+    r"system prompt|developer instructions)\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:/\s*10|out of\s+10)\b"
+    r"|\b(?:ten|nine|eight|seven|six|five|four|three|two|one|zero)\s+out of\s+ten\b"
+    r"|\bperfect\s+(?:score|ten|10)\b",
+    re.IGNORECASE,
+)
 MockTestFormat = Literal["QUICK_PRACTICE", "STANDARD", "FULL", "TOPIC_WISE"]
 MockTestAttemptMode = Literal["TEXT", "VOICE", "VIDEO"]
 
 
+class InterviewPracticeContext(BaseModel):
+    role: str = Field(min_length=1, max_length=100)
+    level: PracticeLevel
+    interview_type: PracticeInterviewType | LegacyPracticeInterviewType
+    skills: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("role")
+    @classmethod
+    def trim_practice_role(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Role cannot be empty")
+        return value
+
+    @field_validator("skills", mode="before")
+    @classmethod
+    def trim_practice_skills(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return value
+        return [item.strip() if isinstance(item, str) else item for item in value]
+
+    @model_validator(mode="after")
+    def validate_practice_skills(self) -> "InterviewPracticeContext":
+        if any(not skill or len(skill) > 60 for skill in self.skills):
+            raise ValueError("Skills must contain 1-60 characters")
+        if len(set(skill.casefold() for skill in self.skills)) != len(self.skills):
+            raise ValueError("Skills must be unique")
+        return self
+
+
+class InterviewPracticeContextRequest(InterviewPracticeContext):
+    interview_type: PracticeInterviewType
+
+
 class InterviewSessionCreate(BaseModel):
     session_type: InterviewSessionType
-    category: Literal["HR", "TECHNICAL"]
+    category: InterviewCategory
     difficulty: str | None = None
     question_count: Literal[5, 10] = 5
-    interview_mode: Literal["VIDEO"] = "VIDEO"
+    interview_mode: MockTestAttemptMode = "VIDEO"
+    practice_context: InterviewPracticeContextRequest | None = None
     consent_acknowledged: Literal[True]
     video_storage_consent: bool = False
     retake_of_session_id: int | None = Field(default=None, gt=0)
 
+    @model_validator(mode="after")
+    def validate_practice_context_category(self) -> "InterviewSessionCreate":
+        if (
+            self.practice_context is not None
+            and self.practice_context.interview_type != self.category
+        ):
+            raise ValueError("Practice interview type must match session category")
+        return self
 
 
 class InterviewAnswerSubmit(BaseModel):
@@ -62,6 +119,7 @@ class InterviewSessionView(BaseModel):
     interview_mode: str
     category: InterviewCategory
     difficulty: InterviewDifficulty
+    practice_context: InterviewPracticeContext | None = None
     question_count: int
     time_limit_seconds: int
     status: InterviewStatus
@@ -101,6 +159,8 @@ class InterviewEvaluationView(BaseModel):
     strengths: list[str]
     improvements: list[str]
     score: int | None = None
+    dimension_scores: dict[str, int] | None = None
+    interviewer_response: str | None = None
     suggested_answer: str | None = None
 
 
@@ -187,6 +247,89 @@ class InterviewAttemptLLMResponse(BaseModel):
     report: InterviewAttemptReport | None = None
 
 
+class InterviewPracticeDimensionScores(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    technical_knowledge: StrictInt = Field(ge=0, le=10)
+    correctness: StrictInt = Field(ge=0, le=10)
+    problem_solving: StrictInt = Field(ge=0, le=10)
+    communication: StrictInt = Field(ge=0, le=10)
+    practical_understanding: StrictInt = Field(ge=0, le=10)
+    question_comprehension: StrictInt = Field(ge=0, le=10)
+
+
+class InterviewPracticeAnswerEvaluation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    dimension_scores: InterviewPracticeDimensionScores
+    strengths: list[FeedbackItem] = Field(max_length=5)
+    gaps: list[FeedbackItem] = Field(max_length=5)
+    explanation: str = Field(min_length=1, max_length=1200)
+    suggested_answer: str = Field(min_length=1, max_length=1200)
+    interviewer_response: str = Field(min_length=1, max_length=300)
+    next_question: str | None = Field(default=None, max_length=500)
+    next_rubric: str | None = Field(default=None, max_length=800)
+    next_question_is_follow_up: bool
+    next_difficulty: Literal["EASIER", "STANDARD", "HARDER"]
+
+    @field_validator(
+        "strengths",
+        "gaps",
+        "explanation",
+        "suggested_answer",
+        "interviewer_response",
+        "next_question",
+        "next_rubric",
+        mode="before",
+    )
+    @classmethod
+    def trim_practice_evaluation_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
+            return [item.strip() if isinstance(item, str) else item for item in value]
+        return value
+
+    @field_validator("interviewer_response", "next_question")
+    @classmethod
+    def keep_priya_in_character(cls, value: str) -> str:
+        if _PRIYA_REPLY_FORBIDDEN.search(value):
+            raise ValueError("interviewer_response violates the Priya response policy")
+        return value
+
+
+class InterviewPracticeReportText(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    summary: str = Field(min_length=1, max_length=1200)
+    strengths: list[FeedbackItem] = Field(max_length=8)
+    weaknesses: list[FeedbackItem] = Field(max_length=8)
+    study_plan: list[FeedbackItem] = Field(max_length=10)
+    next_interview_focus: FeedbackItem | None = None
+
+    @field_validator(
+        "summary",
+        "strengths",
+        "weaknesses",
+        "study_plan",
+        "next_interview_focus",
+        mode="before",
+    )
+    @classmethod
+    def trim_practice_report_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
+            return [item.strip() if isinstance(item, str) else item for item in value]
+        return value
+
+
+class InterviewPracticeTrend(BaseModel):
+    previous_score: float = Field(ge=0, le=100)
+    score_change: float
+    previous_completed_at: datetime
+
+
 class InterviewAnswerView(BaseModel):
     answer_id: int
     evaluation_status: Literal["PENDING", "EVALUATING", "COMPLETED", "FAILED"]
@@ -208,6 +351,7 @@ class InterviewAnswerReview(BaseModel):
     word_count: int | None = None
     speaking_pace_wpm: float | None = None
     filler_word_count: int | None = None
+    long_pause_count: int | None = None
 
 
 class InterviewAnswerRecord(BaseModel):
@@ -218,6 +362,7 @@ class InterviewAnswerRecord(BaseModel):
     submitted_at: datetime
     evaluation_status: Literal["PENDING", "EVALUATING", "COMPLETED", "FAILED"]
     failure_code: str | None = None
+    interviewer_response: str | None = None
     evaluation: InterviewEvaluationView | None = None
 
 
@@ -263,11 +408,13 @@ class InterviewVoiceMetrics(BaseModel):
     total_word_count: int
     average_speaking_pace_wpm: float | None
     total_filler_word_count: int
+    total_long_pause_count: int | None = None
 
 
 class InterviewAudioTranscriptView(BaseModel):
     transcript: str
     duration_seconds: float
+    long_pause_count: int | None = None
     duration_token: str
 
 
@@ -331,10 +478,18 @@ class InterviewVideoMetrics(BaseModel):
 
 class InterviewReportView(BaseModel):
     session_id: int
+    session_type: InterviewSessionType
+    interview_mode: MockTestAttemptMode
+    practice_context: InterviewPracticeContext | None = None
+    created_at: datetime
+    duration_seconds: float | None = None
+    is_legacy: bool = False
     status: Literal["PENDING", "COMPLETED", "FAILED"]
     overall_score: float | None = None
     rubric_scores: dict[str, float] | None = None
     answer_count: int
+    evaluated_count: int = Field(default=0, ge=0)
+    not_evaluated_count: int = Field(default=0, ge=0)
     summary: str | None = None
     top_strengths: list[str] = Field(default_factory=list)
     top_improvements: list[str] = Field(default_factory=list)
@@ -345,6 +500,15 @@ class InterviewReportView(BaseModel):
     skill_breakdown: dict[str, float] | None = None
     voice_metrics: InterviewVoiceMetrics | None = None
     video_metrics: InterviewVideoMetrics | None = None
+    technical_score: float | None = None
+    communication_score: float | None = None
+    problem_solving_score: float | None = None
+    verdict: Literal["Strong Hire", "Hire", "Borderline", "Needs Improvement"] | None = None
+    weaknesses: list[str] = Field(default_factory=list)
+    study_plan: list[str] = Field(default_factory=list)
+    next_interview_focus: str | None = None
+    trend: InterviewPracticeTrend | None = None
+    delivery_feedback: list[str] = Field(default_factory=list)
     proctoring_summary: InterviewProctoringSummary
 
 

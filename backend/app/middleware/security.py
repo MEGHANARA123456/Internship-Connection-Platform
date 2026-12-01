@@ -108,6 +108,40 @@ def _interview_video_chunk_route(path: str) -> bool:
     )
 
 
+def _interview_ai_operation(path: str) -> str | None:
+    parts = path.strip("/").split("/")
+    if (
+        len(parts) == 6
+        and parts[:4] == ["api", "v1", "interviews", "sessions"]
+        and parts[4].isdigit()
+        and parts[5] in {"answers", "complete"}
+    ):
+        return parts[5]
+    if (
+        len(parts) == 7
+        and parts[:4] == ["api", "v1", "interviews", "sessions"]
+        and parts[4].isdigit()
+        and parts[5:] == ["evaluation", "retry"]
+    ):
+        return "report"
+    return None
+
+
+def _profile_resume_operation(path: str, method: str) -> str | None:
+    if method != "POST":
+        return None
+    parts = path.strip("/").split("/")
+    if parts == ["api", "v1", "profiles", "student", "resume"]:
+        return "upload"
+    if tuple(parts) in {
+        ("api", "v1", "profiles", "student", "resume", "preview"),
+        ("api", "v1", "profiles", "student", "resume", "parse"),
+        ("api", "v1", "profiles", "student", "resume", "apply-parsed"),
+    }:
+        return "parse"
+    return None
+
+
 def _oversized_interview_audio_request(request: Request, limit: int) -> bool:
     content_length = request.headers.get("content-length")
     if content_length is None:
@@ -234,6 +268,10 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             )
             is_interview_audio = _interview_audio_route(path)
             is_interview_video_chunk = _interview_video_chunk_route(path)
+            interview_ai_operation = (
+                _interview_ai_operation(path) if request.method == "POST" else None
+            )
+            profile_resume_operation = _profile_resume_operation(path, request.method)
             audio_limit = min(settings.interview_stt_max_audio_bytes, 10 * 1024 * 1024)
             video_chunk_limit = settings.interview_video_max_chunk_bytes
             audio_request_too_large = (
@@ -265,6 +303,24 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 limit = settings.rate_limit_requests
                 window = settings.rate_limit_window_seconds
                 keys = [f"interview-video:user:{user_id}" if user_id else f"interview-video:ip:{ip}"]
+            elif interview_ai_operation:
+                limit = settings.rate_limit_requests
+                window = settings.rate_limit_window_seconds
+                key = (
+                    f"interview-ai:{interview_ai_operation}:user:{user_id}"
+                    if user_id
+                    else f"interview-ai:{interview_ai_operation}:ip:{ip}"
+                )
+                keys = [key]
+            elif profile_resume_operation:
+                limit = min(settings.rate_limit_requests, 10)
+                window = 60
+                key = (
+                    f"profile-resume:{profile_resume_operation}:user:{user_id}"
+                    if user_id
+                    else f"profile-resume:{profile_resume_operation}:ip:{ip}"
+                )
+                keys = [key]
             elif _strict_auth_route(path):
                 limit = settings.auth_rate_limit_requests
                 window = settings.auth_rate_limit_window_seconds

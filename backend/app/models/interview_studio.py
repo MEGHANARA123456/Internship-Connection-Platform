@@ -70,6 +70,7 @@ class InterviewSession(Base):
     )
     category: Mapped[str] = mapped_column(String(30), nullable=False)
     difficulty: Mapped[str] = mapped_column(String(20), nullable=False)
+    practice_context: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     legacy_category: Mapped[str | None] = mapped_column(String(50), nullable=True)
     legacy_difficulty: Mapped[str | None] = mapped_column(String(50), nullable=True)
     question_count: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
@@ -317,8 +318,12 @@ class InterviewStudioUsageEvent(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     audio_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    feature_name: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="interview", server_default="interview"
+    )
     error_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
     provider_name: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     session_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     answer_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -396,6 +401,7 @@ class InterviewAnswer(Base):
     word_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     speaking_pace_wpm: Mapped[float | None] = mapped_column(Float, nullable=True)
     filler_word_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    long_pause_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     submitted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -455,6 +461,8 @@ class InterviewEvaluation(Base):
     strengths: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     improvements: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dimension_scores: Mapped[dict[str, int] | None] = mapped_column(JSON, nullable=True)
+    interviewer_response: Mapped[str | None] = mapped_column(Text, nullable=True)
     suggested_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
     failure_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
     provider_name: Mapped[str | None] = mapped_column(String(40), nullable=True)
@@ -497,9 +505,11 @@ class InterviewReport(Base):
     top_strengths: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     top_improvements: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     next_steps: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    practice_details: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     answer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     failure_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    evaluating_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

@@ -38,7 +38,42 @@ async def test_stt_adapter_uses_independent_key_and_whisper_endpoint():
     assert requests[0].url.path == "/openai/v1/audio/transcriptions"
     assert requests[0].headers["Authorization"] == "Bearer stt-test-key"
     assert b"whisper-large-v3-turbo" in requests[0].content
+    assert b"verbose_json" in requests[0].content
     assert b"interview-answer.webm" in requests[0].content
+
+
+@pytest.mark.anyio
+async def test_stt_pause_count_uses_timestamped_segments(monkeypatch):
+    async def duration(*_args, **_kwargs):
+        return 12.0
+
+    monkeypatch.setattr(voice_service, "_audio_duration", duration)
+    provider = InterviewSTTProvider(
+        Settings(interview_stt_api_key="stt-test-key"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "text": "A clear response.",
+                    "segments": [
+                        {"start": 0.0, "end": 1.0},
+                        {"start": 1.8, "end": 2.5},
+                        {"start": 5.0, "end": 6.0},
+                    ],
+                },
+            )
+        ),
+    )
+
+    transcript, duration_seconds, pause_count = await voice_service.transcribe_audio_clip(
+        b"audio bytes",
+        "audio/webm",
+        provider,
+    )
+
+    assert transcript == "A clear response."
+    assert duration_seconds == 12.0
+    assert pause_count == 1
 
 
 @pytest.mark.anyio
@@ -65,6 +100,7 @@ def test_audio_duration_token_is_bound_to_student_session_and_question():
         student_id=3,
         session_id=7,
         question_id=11,
+        long_pause_count=2,
         settings=settings,
     )
 
@@ -75,6 +111,13 @@ def test_audio_duration_token_is_bound_to_student_session_and_question():
         question_id=11,
         settings=settings,
     ) == 12.5
+    assert voice_service.verify_audio_delivery_metrics_token(
+        token,
+        student_id=3,
+        session_id=7,
+        question_id=11,
+        settings=settings,
+    ) == (12.5, 2)
     with pytest.raises(InterviewVoiceError) as error:
         verify_audio_duration_token(
             token,

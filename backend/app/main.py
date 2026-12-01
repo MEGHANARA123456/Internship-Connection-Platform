@@ -221,6 +221,27 @@ async def _log_interview_llm_configuration(settings) -> None:
         settings.interview_llm_provider.strip() or "unknown",
         settings.interview_llm_model.strip() or "unknown",
     )
+    max_batch_token_budget = settings.llm_batch_max_prompt_tokens + 4000
+    provider_tpm_limits = {
+        "groq": settings.groq_tpm_limit or settings.llm_tpm_limit,
+        "gemini": settings.gemini_tpm_limit or settings.llm_tpm_limit,
+        "openrouter": settings.openrouter_tpm_limit or settings.llm_tpm_limit,
+    }
+    providers_over_batch_budget = {
+        provider: tpm_limit
+        for provider, tpm_limit in provider_tpm_limits.items()
+        if max_batch_token_budget > tpm_limit
+    }
+    if providers_over_batch_budget:
+        logger.warning(
+            "Interview LLM batch prompt and completion token budget exceeds provider TPM limits.",
+            extra={
+                "batch_prompt_tokens": settings.llm_batch_max_prompt_tokens,
+                "batch_max_completion_tokens": 4000,
+                "batch_request_token_budget": max_batch_token_budget,
+                "provider_tpm_limits": providers_over_batch_budget,
+            },
+        )
     missing_interview_settings = [
         name
         for name, value in (

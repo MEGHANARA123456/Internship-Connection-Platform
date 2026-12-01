@@ -359,7 +359,7 @@ async def create_recording(
         student_id=student_id,
         storage_key=str(uuid.uuid4()),
         status="UPLOADING",
-        source_type="mock" if session.mock_test_id is not None else "real",
+        source_type="mock",
         storage_backend=settings.effective_interview_video_storage_backend,
         mime_type="",
         chunk_count=0,

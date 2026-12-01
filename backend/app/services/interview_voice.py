@@ -30,6 +30,7 @@ _WORD_PATTERN = re.compile(r"\b[\w]+(?:['’][\w]+)*\b", re.UNICODE)
 _FILLER_PATTERN = re.compile(r"\b(?:erm|uh|um|er|hmm|mm)\b", re.IGNORECASE)
 _MAX_AUDIO_BYTES = 10 * 1024 * 1024
 _DURATION_TOKEN_TTL_SECONDS = 30 * 60
+_LONG_PAUSE_SECONDS = 2.0
 
 
 class InterviewVoiceError(RuntimeError):
@@ -140,6 +141,14 @@ class InterviewSTTProvider:
         return bool(self._settings.interview_stt_api_key)
 
     async def transcribe(self, audio: bytes, content_type: str) -> str:
+        transcript, _segments = await self.transcribe_with_segments(audio, content_type)
+        return transcript
+
+    async def transcribe_with_segments(
+        self,
+        audio: bytes,
+        content_type: str,
+    ) -> tuple[str, list[tuple[float, float]]]:
         if not self._settings.interview_stt_api_key:
             raise InterviewVoiceError(503, "stt_not_configured")
         url = self._transcription_url()
@@ -161,7 +170,7 @@ class InterviewSTTProvider:
                     },
                     data={
                         "model": self._settings.interview_stt_model,
-                        "response_format": "json",
+                        "response_format": "verbose_json",
                         "temperature": "0",
                     },
                     files={
@@ -192,12 +201,30 @@ class InterviewSTTProvider:
             transcript = body["text"]
             if not isinstance(transcript, str):
                 raise ValueError
+            raw_segments = body.get("segments", [])
+            if not isinstance(raw_segments, list):
+                raise ValueError
+            segments = []
+            for segment in raw_segments:
+                if not isinstance(segment, dict):
+                    continue
+                start = segment.get("start")
+                end = segment.get("end")
+                if (
+                    isinstance(start, (int, float))
+                    and isinstance(end, (int, float))
+                    and math.isfinite(start)
+                    and math.isfinite(end)
+                    and 0 <= start <= end
+                ):
+                    segments.append((float(start), float(end)))
+            segments.sort(key=lambda segment: segment[0])
         except (ValueError, KeyError, TypeError):
             raise InterviewVoiceError(502, "stt_invalid_response") from None
         transcript = transcript.strip()
         if not transcript:
             raise InterviewVoiceError(422, "stt_empty_transcript")
-        return transcript
+        return transcript, segments
 
     def _transcription_url(self) -> str:
         base_url = self._settings.interview_stt_base_url.strip().rstrip("/")
@@ -222,7 +249,7 @@ async def transcribe_audio_clip(
     audio: bytes,
     content_type: str,
     provider: InterviewSTTProvider | None = None,
-) -> tuple[str, float]:
+) -> tuple[str, float, int | None]:
     settings = get_settings()
     media_type = content_type.split(";", 1)[0].strip().casefold()
     if media_type not in AUDIO_EXTENSIONS:
@@ -235,8 +262,16 @@ async def transcribe_audio_clip(
     if not provider.is_configured:
         raise InterviewVoiceError(503, "stt_not_configured")
     duration = await _audio_duration(audio, settings=settings)
-    transcript = await provider.transcribe(audio, media_type)
-    return transcript, duration
+    transcript, segments = await provider.transcribe_with_segments(audio, media_type)
+    if not segments:
+        return transcript, duration, None
+    long_pause_count = sum(
+        1
+        for (_previous_start, previous_end), (current_start, _current_end)
+        in zip(segments, segments[1:])
+        if current_start - previous_end >= _LONG_PAUSE_SECONDS
+    )
+    return transcript, duration, long_pause_count
 
 
 def create_audio_duration_token(
@@ -245,6 +280,7 @@ def create_audio_duration_token(
     student_id: int,
     session_id: int,
     question_id: int,
+    long_pause_count: int | None = None,
     settings: Settings | None = None,
 ) -> str:
     settings = settings or get_settings()
@@ -254,6 +290,7 @@ def create_audio_duration_token(
             "student": student_id,
             "session": session_id,
             "question": question_id,
+            "long_pauses": long_pause_count,
             "expires": int(time.time()) + _DURATION_TOKEN_TTL_SECONDS,
         },
         separators=(",", ":"),
@@ -274,6 +311,24 @@ def verify_audio_duration_token(
     question_id: int,
     settings: Settings | None = None,
 ) -> float:
+    duration, _long_pause_count = verify_audio_delivery_metrics_token(
+        token,
+        student_id=student_id,
+        session_id=session_id,
+        question_id=question_id,
+        settings=settings,
+    )
+    return duration
+
+
+def verify_audio_delivery_metrics_token(
+    token: str,
+    *,
+    student_id: int,
+    session_id: int,
+    question_id: int,
+    settings: Settings | None = None,
+) -> tuple[float, int | None]:
     settings = settings or get_settings()
     try:
         encoded_payload, encoded_signature = token.split(".", 1)
@@ -288,6 +343,7 @@ def verify_audio_duration_token(
             raise ValueError
         claims = json.loads(payload)
         duration = float(claims["duration"])
+        long_pause_count = claims.get("long_pauses")
         if (
             claims["student"] != student_id
             or claims["session"] != session_id
@@ -295,9 +351,17 @@ def verify_audio_duration_token(
             or int(claims["expires"]) < int(time.time())
             or not math.isfinite(duration)
             or duration < 0.01
+            or (
+                long_pause_count is not None
+                and (
+                    type(long_pause_count) is not int
+                    or long_pause_count < 0
+                    or long_pause_count > 1000
+                )
+            )
         ):
             raise ValueError
-        return duration
+        return duration, long_pause_count
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         raise InterviewVoiceError(422, "invalid_audio_duration_token") from None
 
