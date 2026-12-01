@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useState } from 'react'
-import { Route, Routes, Navigate, Outlet, useParams } from 'react-router-dom'
+import { Route, Routes, Navigate, Outlet, useLocation, useParams } from 'react-router-dom'
 import { Navbar } from './components/layout/Navbar'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { GuestRoute } from './components/GuestRoute'
@@ -217,6 +217,7 @@ const OpportunitiesPage = lazy(async () => ({ default: (await studentPages()).Op
 const ApplicationsPage = lazy(async () => ({ default: (await studentPages()).ApplicationsPage }))
 const ApplicationTimelinePage = lazy(async () => ({ default: (await studentPages()).ApplicationTimelinePage }))
 const StudentProfilePage = lazy(async () => ({ default: (await studentPages()).StudentProfilePage }))
+const ResumeReviewPage = lazy(async () => ({ default: (await import('./components/profile/ResumeReviewPage')).ResumeReviewPage }))
 const StudentAnalyticsPage = lazy(async () => ({ default: (await studentPages()).StudentAnalyticsPage }))
 const interviewStudioPages = () => import('./pages/interviews/InterviewStudioPage')
 const InterviewStudioPage = lazy(async () => ({ default: (await interviewStudioPages()).InterviewStudioPage }))
@@ -279,6 +280,12 @@ function CommunicationLayout() {
   return role === 'COMPANY' ? <CompanyPortalShell /> : <Outlet />
 }
 
+export function RouteAwareChatbot() {
+  const { pathname } = useLocation()
+  if (pathname.startsWith(routes.interviewStudio)) return null
+  return <Suspense fallback={null}><ChatbotWidget /></Suspense>
+}
+
 export default function App() {
   return (
     <ToastProvider>
@@ -328,6 +335,7 @@ export default function App() {
               <Route path={routes.applications()} element={<ApplicationsPage />} />
               <Route path={routes.applicationDetail} element={<ApplicationTimelinePage />} />
               <Route path={routes.studentProfile} element={<StudentProfilePage />} />
+              <Route path={routes.studentResumeReview} element={<ResumeReviewPage />} />
               <Route path={routes.skillHistory} element={<SkillAssessmentHistoryPage />} />
               <Route path={routes.skillResultRoute} element={<SkillAssessmentResultPage />} />
               <Route path={routes.interviewStudio} element={<InterviewStudioPage />} />
@@ -406,7 +414,7 @@ export default function App() {
 
         <Footer />
         <CookieConsentBanner />
-        <Suspense fallback={null}><ChatbotWidget /></Suspense>
+        <RouteAwareChatbot />
         </div>
       </MobileViewSimulator>
     </ToastProvider>

@@ -48,6 +48,45 @@ export type AdminInterviewProviderStatus = {
   last_error: string | null
 }
 
+export type AdminInterviewFailureCategory =
+  | 'missing_key'
+  | 'quota'
+  | 'timeout'
+  | 'bad_model'
+  | 'invalid_response'
+  | 'other'
+
+export type AdminInterviewFailuresResponse = {
+  period_days: 7 | 30 | 90
+  summary: {
+    total_sessions: number
+    successful: number
+    failed: number
+    failure_rate: number
+    average_response_ms: number
+    interview_failures: number
+  }
+  provider_breakdown: Array<{
+    provider: string
+    total: number
+    successful: number
+    failed: number
+  }>
+  failures: Array<{
+    time: string
+    feature: 'interview' | 'chatbot' | 'resume'
+    provider: string
+    model: string
+    error_category: AdminInterviewFailureCategory
+    message: string
+  }>
+  pagination: {
+    limit: number
+    offset: number
+    total: number
+  }
+}
+
 export async function listAdminInterviewQuestions(params = {}) {
   return (await api.get<{ items: AdminInterviewQuestion[]; total: number; counts: Record<string, number> }>(
     `${root}/questions`,
@@ -123,8 +162,14 @@ export async function getAdminInterviewAnalytics() {
   return (await api.get<Record<string, unknown>>(`${root}/analytics`)).data
 }
 
-export async function getAdminInterviewFailures() {
-  return (await api.get<Record<string, unknown>>(`${root}/failures`)).data
+export async function getAdminInterviewFailures(params: {
+  days?: 7 | 30 | 90
+  provider?: string
+  error_category?: AdminInterviewFailureCategory
+  limit?: number
+  offset?: number
+} = {}) {
+  return (await api.get<AdminInterviewFailuresResponse>(`${root}/failures`, { params })).data
 }
 
 export async function retryAdminInterviewFailures(limit = 10) {

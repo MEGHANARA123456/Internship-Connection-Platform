@@ -27,6 +27,7 @@ describe('resolvePostLoginTarget', () => {
     expect(resolvePostLoginTarget('STUDENT', '/applications?status=applied')).toBe('/applications?status=applied')
     expect(resolvePostLoginTarget('STUDENT', '/saved')).toBe('/saved')
     expect(resolvePostLoginTarget('STUDENT', '/profile/student')).toBe('/profile/student')
+    expect(resolvePostLoginTarget('STUDENT', routes.studentResumeReview)).toBe(routes.studentResumeReview)
     expect(resolvePostLoginTarget('STUDENT', '/interviews')).toBe('/interviews')
     expect(resolvePostLoginTarget('STUDENT', '/messages')).toBe('/messages')
     expect(resolvePostLoginTarget('STUDENT', '/notifications')).toBe('/notifications')

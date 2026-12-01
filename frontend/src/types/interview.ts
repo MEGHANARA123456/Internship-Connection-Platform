@@ -1,7 +1,14 @@
-export type InterviewCategory = 'HR' | 'TECHNICAL'
+export const INTERVIEW_CATEGORIES = [
+  { value: 'HR', label: 'HR' },
+  { value: 'TECHNICAL', label: 'Technical' },
+] as const
+export type InterviewCategory = (typeof INTERVIEW_CATEGORIES)[number]['value']
 export type InterviewDifficulty = 'INTERMEDIATE'
 export type InterviewSessionType = 'PRACTICE' | 'ASSESSMENT'
 export type InterviewMode = 'TEXT' | 'VOICE' | 'VIDEO'
+export type PracticeInterviewType = InterviewCategory
+export type LegacyPracticeInterviewType = PracticeInterviewType | 'BEHAVIORAL' | 'MIXED'
+export type PracticeLevel = 'INTERN' | 'ENTRY' | 'JUNIOR' | 'MID' | 'SENIOR'
 export type InterviewSessionStatus =
   | 'CREATED'
   | 'IN_PROGRESS'
@@ -20,6 +27,7 @@ export interface InterviewSession {
   interview_mode: InterviewMode
   category: InterviewCategory
   difficulty: InterviewDifficulty
+  practice_context?: InterviewPracticeContext | null
   question_count: number
   time_limit_seconds: number
   status: InterviewSessionStatus
@@ -32,6 +40,17 @@ export interface InterviewSession {
   started_at: string | null
   expires_at: string | null
   completed_at: string | null
+}
+
+export interface InterviewPracticeContext {
+  role: string
+  level: PracticeLevel
+  interview_type: LegacyPracticeInterviewType
+  skills: string[]
+}
+
+export interface InterviewPracticeContextRequest extends Omit<InterviewPracticeContext, 'interview_type'> {
+  interview_type: PracticeInterviewType
 }
 
 export interface InterviewQuestion {
@@ -60,6 +79,7 @@ export interface InterviewSessionCreate {
   difficulty?: InterviewDifficulty
   question_count: 5 | 10
   interview_mode: InterviewMode
+  practice_context?: InterviewPracticeContextRequest
   consent_acknowledged: true
   video_storage_consent?: boolean
   retake_of_session_id?: number
@@ -75,6 +95,8 @@ export interface InterviewEvaluation {
   strengths: string[]
   improvements: string[]
   score?: number | null
+  dimension_scores?: Record<string, number> | null
+  interviewer_response?: string | null
   suggested_answer?: string | null
 }
 
@@ -94,6 +116,7 @@ export interface InterviewAnswerRecord {
   submitted_at: string
   evaluation_status: InterviewEvaluationStatus
   failure_code: string | null
+  interviewer_response?: string | null
   evaluation: InterviewEvaluation | null
 }
 
@@ -148,6 +171,7 @@ export interface InterviewAnswerReview {
   word_count: number | null
   speaking_pace_wpm: number | null
   filler_word_count: number | null
+  long_pause_count?: number | null
 }
 
 export interface InterviewVoiceMetrics {
@@ -155,6 +179,7 @@ export interface InterviewVoiceMetrics {
   total_word_count: number
   average_speaking_pace_wpm: number | null
   total_filler_word_count: number
+  total_long_pause_count?: number | null
 }
 
 export interface InterviewVideoMetrics {
@@ -208,15 +233,24 @@ export interface InterviewVideoPolicy {
 export interface InterviewAudioTranscript {
   transcript: string
   duration_seconds: number
+  long_pause_count?: number | null
   duration_token: string
 }
 
 export interface InterviewReport {
   session_id: number
+  session_type: InterviewSessionType
+  interview_mode: InterviewMode
+  practice_context?: InterviewPracticeContext | null
+  created_at: string
+  duration_seconds: number | null
+  is_legacy?: boolean
   status: InterviewEvaluationStatus
   overall_score: number | null
   rubric_scores: Record<string, number> | null
   answer_count: number
+  evaluated_count?: number
+  not_evaluated_count?: number
   summary: string | null
   top_strengths?: string[]
   top_improvements?: string[]
@@ -227,6 +261,19 @@ export interface InterviewReport {
   skill_breakdown?: Record<string, number> | null
   voice_metrics: InterviewVoiceMetrics | null
   video_metrics?: InterviewVideoMetrics | null
+  technical_score?: number | null
+  communication_score?: number | null
+  problem_solving_score?: number | null
+  verdict?: 'Strong Hire' | 'Hire' | 'Borderline' | 'Needs Improvement' | null
+  weaknesses?: string[]
+  study_plan?: string[]
+  next_interview_focus?: string | null
+  trend?: {
+    previous_score: number
+    score_change: number
+    previous_completed_at: string
+  } | null
+  delivery_feedback?: string[]
   proctoring_summary: InterviewProctoringSummary
 }
 

@@ -13,6 +13,7 @@ interface DataListProps<T> {
   columns: DataListColumn<T>[]
   actions?: (row: T) => ReactNode
   loading?: boolean
+  scrollable?: boolean
   emptyState?: ReactNode
 }
 
@@ -23,6 +24,7 @@ export function DataList<T>({
   columns,
   actions,
   loading = false,
+  scrollable = false,
   emptyState = 'No items found.',
 }: DataListProps<T>) {
   if (loading && rows.length === 0) {
@@ -33,9 +35,9 @@ export function DataList<T>({
   }
 
   return (
-    <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+    <div className={`rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${scrollable ? 'max-h-[65vh] overflow-y-auto overflow-x-hidden' : 'overflow-x-auto'}`}>
       <table aria-label={ariaLabel} className="w-full text-left text-sm">
-        <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800 dark:text-slate-300">
+        <thead className={`bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800 dark:text-slate-300 ${scrollable ? 'sticky top-0 z-10' : ''}`}>
           <tr>
             {columns.map((column) => <th key={column.key} scope="col" className="px-4 py-3">{column.header}</th>)}
             {actions && <th scope="col" className="px-4 py-3">Actions</th>}

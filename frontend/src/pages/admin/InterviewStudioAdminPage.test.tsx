@@ -1,11 +1,10 @@
-import { fireEvent, render as baseRender, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render as baseRender, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactElement } from 'react'
 import { ToastProvider } from '../../components/ui/ToastProvider'
 import {
   approveAdminInterviewQuestion,
-  getAdminInterviewAnalytics,
   getAdminInterviewAudit,
   getAdminInterviewFailures,
   getAdminInterviewProviderStatus,
@@ -25,7 +24,6 @@ vi.mock('../../services/interviewStudioAdminService', () => ({
   createAdminInterviewCategory: vi.fn(),
   createAdminInterviewQuestion: vi.fn(),
   createAdminInterviewTest: vi.fn(),
-  getAdminInterviewAnalytics: vi.fn(),
   getAdminInterviewAudit: vi.fn(),
   getAdminInterviewFailures: vi.fn(),
   getAdminInterviewProviderStatus: vi.fn(),
@@ -69,17 +67,19 @@ describe('InterviewStudioAdminPage', () => {
       difficulties: [],
     })
     vi.mocked(getAdminInterviewAudit).mockResolvedValue([])
-    vi.mocked(getAdminInterviewAnalytics).mockResolvedValue({
-      sessions_started: 0,
-      sessions_completed: 0,
-      mode_split: { TEXT: 0, VOICE: 0, VIDEO: 0 },
-      daily: [],
-      proctoring: { violation_count: 0, types: {} },
-    })
     vi.mocked(getAdminInterviewFailures).mockResolvedValue({
-      evaluations: [],
-      reports: [],
-      provider_failures: [],
+      period_days: 30,
+      summary: {
+        total_sessions: 0,
+        successful: 0,
+        failed: 0,
+        failure_rate: 0,
+        average_response_ms: 0,
+        interview_failures: 0,
+      },
+      provider_breakdown: [],
+      failures: [],
+      pagination: { limit: 25, offset: 0, total: 0 },
     })
     vi.mocked(getAdminInterviewProviderStatus).mockResolvedValue({
       configured: true,
@@ -127,7 +127,7 @@ describe('InterviewStudioAdminPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Categories' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent("Can't reach the server. Check your connection and retry.")
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1)
   })
 
   it('maps permission failures on Settings to a friendly message', async () => {
@@ -176,78 +176,89 @@ describe('InterviewStudioAdminPage', () => {
   })
 
   it('loads usage and failures independently and shows empty states', async () => {
-    vi.mocked(getAdminInterviewAnalytics).mockRejectedValue({
+    vi.mocked(getAdminInterviewFailures).mockRejectedValue({
       response: { status: 500, data: { detail: 'database error' } },
-    })
-    vi.mocked(getAdminInterviewFailures).mockResolvedValue({
-      evaluations: [],
-      reports: [],
-      provider_failures: [],
     })
     render(<InterviewStudioAdminPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Usage & failures' }))
 
-    expect(await screen.findByText('No data yet.')).toBeInTheDocument()
-    expect(await screen.findByRole('alert')).toHaveTextContent('Something went wrong on our side. Please retry.')
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not load LLM usage and failures (HTTP 500).',
+    )
+    expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1)
     expect(getAdminInterviewFailures).toHaveBeenCalled()
   })
 
-  it('renders usage and failure responses as labelled tables rather than JSON', async () => {
-    vi.mocked(getAdminInterviewAnalytics).mockResolvedValue({
-      sessions_started: 7,
-      sessions_completed: 4,
-      mode_split: { TEXT: 1, VOICE: 2, VIDEO: 4 },
-      daily: [{ date: '2026-11-23', mode: 'VIDEO', started: 4, completed: 3 }],
-      proctoring: { violation_count: 2, types: { FULLSCREEN_EXIT: 1, WINDOW_BLUR: 1 } },
-    })
+  it('renders metadata-only usage summaries, provider breakdown, and failures', async () => {
     vi.mocked(getAdminInterviewFailures).mockResolvedValue({
-      evaluations: [{ code: 'provider_not_configured', count: 3 }],
-      reports: [],
-      provider_failures: [],
+      period_days: 30,
+      summary: {
+        total_sessions: 7,
+        successful: 4,
+        failed: 3,
+        failure_rate: 3 / 7,
+        average_response_ms: 820,
+        interview_failures: 2,
+      },
+      provider_breakdown: [{
+        provider: 'groq',
+        total: 7,
+        successful: 4,
+        failed: 3,
+      }],
+      failures: [{
+        time: '2026-11-23T12:30:00Z',
+        feature: 'resume',
+        provider: 'groq',
+        model: 'test-model',
+        error_category: 'invalid_response',
+        message: 'The provider returned an invalid response.',
+      }],
+      pagination: { limit: 25, offset: 0, total: 1 },
     })
     render(<InterviewStudioAdminPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Usage & failures' }))
 
-    expect(await screen.findByText('AI provider not configured')).toBeInTheDocument()
-    expect(screen.getByText('23 Nov 2026')).toBeInTheDocument()
-    expect(screen.getByText('Fullscreen exit 1')).toBeInTheDocument()
-    expect(screen.getByText('Window blur 1')).toBeInTheDocument()
-    expect(screen.getByText('Aggregated counts only.')).toBeInTheDocument()
-    expect(screen.getByRole('table', { name: /usage by mode/i })).toBeInTheDocument()
-    expect(screen.getByRole('table', { name: /daily usage/i })).toBeInTheDocument()
-    expect(screen.getByRole('table', { name: /failure monitor/i })).toBeInTheDocument()
+    expect(await screen.findByText('Total calls')).toBeInTheDocument()
+    expect(screen.getAllByText('Successful')).not.toHaveLength(0)
+    expect(screen.getByText('42.9%')).toBeInTheDocument()
+    expect(screen.getByText('820 ms')).toBeInTheDocument()
+    expect(screen.getByText('The provider returned an invalid response.')).toBeInTheDocument()
+    expect(screen.getByRole('table', { name: 'Provider failures' })).toBeInTheDocument()
+    expect(screen.getByRole('table', { name: 'Usage by provider' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Usage period' })).toHaveValue('30')
     expect(screen.getByRole('button', { name: 'Retry evaluation batch' })).toBeInTheDocument()
-    expect(screen.queryByText(/"provider_not_configured"/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/answer_id|attempt_id/i)).not.toBeInTheDocument()
   })
 
   it('does not retry a 429 automatically and honors Retry-After', async () => {
-    vi.mocked(getAdminInterviewAnalytics).mockRejectedValue({
+    vi.mocked(getAdminInterviewFailures).mockRejectedValue({
       response: { status: 429, headers: { 'retry-after': '9' } },
     })
     render(<InterviewStudioAdminPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Usage & failures' }))
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('Too many requests, retrying in a few seconds.')
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not load LLM usage and failures (HTTP 429).',
+    )
     expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled()
-    expect(getAdminInterviewAnalytics).toHaveBeenCalledTimes(1)
+    expect(getAdminInterviewFailures).toHaveBeenCalledTimes(1)
   })
 
-  it('reuses fresh cached usage and failure requests when returning to the tab', async () => {
+  it('fetches current usage data again when returning to the tab', async () => {
     render(<InterviewStudioAdminPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Usage & failures' }))
-    await screen.findAllByText('No data yet.')
+    await screen.findByText('No LLM calls recorded in this period')
     await waitFor(() => {
-      expect(getAdminInterviewAnalytics).toHaveBeenCalledTimes(1)
       expect(getAdminInterviewFailures).toHaveBeenCalledTimes(1)
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
     fireEvent.click(screen.getByRole('button', { name: 'Usage & failures' }))
-    await screen.findByRole('table', { name: 'Usage by mode' })
 
-    expect(getAdminInterviewAnalytics).toHaveBeenCalledTimes(1)
-    expect(getAdminInterviewFailures).toHaveBeenCalledTimes(1)
+    await waitFor(() => {
+      expect(getAdminInterviewFailures).toHaveBeenCalledTimes(2)
+    })
   })
 
   it('formats audit actions and summarizes only changed fields', async () => {
@@ -273,6 +284,13 @@ describe('InterviewStudioAdminPage', () => {
     expect(screen.getAllByText('Question #56').length).toBeGreaterThan(0)
     expect(screen.getAllByText('Status: Draft → Approved').length).toBeGreaterThan(0)
     expect(screen.getByText('Filter by action')).toBeInTheDocument()
+    const auditScroller = screen.getByRole('region', { name: 'Scrollable audit log' })
+    expect(auditScroller).toHaveClass('max-h-[65vh]', 'overflow-x-auto', 'overflow-y-auto')
+    expect(within(auditScroller).getByRole('table', { name: 'Interview Studio audit log' })).toBeInTheDocument()
+    expect(within(auditScroller).getAllByRole('columnheader').every(
+      (header) => header.classList.contains('sticky'),
+    )).toBe(true)
+    expect(auditScroller.contains(screen.getByText('Filter by action'))).toBe(false)
     fireEvent.click(screen.getAllByRole('button', { name: 'Details' })[0])
     expect((await screen.findAllByText(/review_status/)).length).toBeGreaterThan(0)
   })

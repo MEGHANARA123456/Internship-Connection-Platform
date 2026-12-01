@@ -130,7 +130,7 @@ export function InterviewHistoryPage() {
               <div className="min-w-0">
                 <p className="font-semibold text-slate-900 dark:text-white">
                   <span className="mr-2 inline-flex rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">
-                    {session.mock_test_id ? 'Mock' : 'Real'}
+                    Practice / Mock
                   </span>
                   {session.category.replaceAll('_', ' ')} · {session.session_type === 'PRACTICE' ? 'Practice' : 'Assessment'} · {session.interview_mode.toLowerCase()}
                 </p>

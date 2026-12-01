@@ -4,7 +4,7 @@ import '@testing-library/jest-dom/vitest'
 import axios, { AxiosError, type AxiosAdapter, type AxiosResponse } from 'axios'
 import { BrowserRouter, MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import App from './App'
+import App, { RouteAwareChatbot } from './App'
 import { LoginPage } from './pages/AuthPages'
 import { api } from './api/client'
 import { ProtectedRoute } from './components/ProtectedRoute'
@@ -63,6 +63,40 @@ describe('platform shell', () => {
     expect(screen.getByText('Browse Internships')).toBeTruthy()
     expect(container.firstElementChild).toHaveClass('bg-transparent')
     expect(container.firstElementChild).not.toHaveClass('bg-slate-50', 'dark:bg-slate-950')
+  })
+
+  describe('Interview Studio chatbot visibility', () => {
+    it.each([
+      '/interview-studio',
+      '/interview-studio/setup',
+      '/interview-studio/session/17',
+      '/interview-studio/report/17',
+      '/interview-studio/history',
+    ])('hides the help chatbot on %s', (path) => {
+      const get = vi.spyOn(api, 'get')
+      render(<MemoryRouter initialEntries={[path]}><RouteAwareChatbot /></MemoryRouter>)
+
+      expect(screen.queryByRole('button', { name: 'Chat with InternSphere AI' })).not.toBeInTheDocument()
+      expect(get).not.toHaveBeenCalled()
+    })
+
+    it('keeps the help chatbot available on other routes', async () => {
+      vi.spyOn(api, 'get').mockResolvedValue({
+        data: {
+          enabled: true,
+          mode: 'retrieval',
+          retrieval: 'bm25',
+          provider_ok: true,
+          provider_configured: true,
+          rag_enabled: true,
+          indexed_chunk_count: 1,
+          last_indexed_at: null,
+        },
+      } as never)
+      render(<MemoryRouter initialEntries={['/opportunities']}><RouteAwareChatbot /></MemoryRouter>)
+
+      expect(await screen.findByRole('button', { name: 'Chat with InternSphere AI' })).toBeInTheDocument()
+    })
   })
 
   it('renders the login form', () => {

@@ -1,5 +1,11 @@
 export function studentProviderFailureMessage(code: string | null | undefined): string {
   const messages: Record<string, string> = {
+    rate_limited: 'The AI evaluator is busy right now. Your answers are saved; try again shortly.',
+    timeout: 'AI evaluation timed out. Your answer is saved; retry evaluation or continue.',
+    auth_failed: 'AI evaluation is unavailable because its service credentials were rejected.',
+    invalid_response: 'The AI returned an invalid evaluation. Your answer is saved; retry evaluation or continue.',
+    session_not_active: 'This practice session is no longer active. Your saved answers are safe.',
+    not_configured: 'AI service not configured.',
     provider_rate_limited: 'The AI evaluator is busy right now. Your answers are saved; try again shortly.',
     evaluation_provider_rate_limited: 'The AI evaluator is busy right now. Your answers are saved; try again shortly.',
     provider_insufficient_quota: 'AI evaluation is unavailable right now. Your answers are saved. Please try again later.',

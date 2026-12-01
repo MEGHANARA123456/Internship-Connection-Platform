@@ -7,11 +7,13 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { Camera, CameraOff, Mic, MicOff, UserRound } from 'lucide-react'
+import { Camera, CameraOff, Mic, MicOff } from 'lucide-react'
 import { Button } from '../ui/Button'
+import { InterviewerAvatar, type InterviewerAvatarState } from './InterviewerAvatar'
 import {
   acknowledgeInterviewVideoRecordingConsent,
   createInterviewVideoRecording,
+  deleteInterviewVideoRecording,
   finalizeInterviewVideoRecording,
   getInterviewVideoRecordingState,
   uploadInterviewVideoChunk,
@@ -23,6 +25,8 @@ import { InterviewVideoRecordingPanel } from './InterviewVideoRecordingPanel'
 
 interface VideoInterviewRoomProps {
   sessionId: number
+  questionText: string | null
+  interviewerState: InterviewerAvatarState
   children: (stream: MediaStream | null) => ReactNode
   onBusyChange: (busy: boolean) => void
 }
@@ -37,6 +41,7 @@ interface PendingChunk {
 }
 
 const CLIENT_CHUNK_BYTES = 4 * 1024 * 1024
+const VIDEO_MAX_DURATION_SECONDS = 20 * 60
 
 function mediaErrorMessage(error: unknown, device: 'camera' | 'microphone'): string {
   const name = (error as { name?: string })?.name
@@ -59,7 +64,13 @@ function secureMediaAvailable(): boolean {
 export const VideoInterviewRoom = forwardRef<
   VideoInterviewRoomHandle,
   VideoInterviewRoomProps
->(function VideoInterviewRoom({ sessionId, children, onBusyChange }, ref) {
+>(function VideoInterviewRoom({
+  sessionId,
+  questionText,
+  interviewerState,
+  children,
+  onBusyChange,
+}, ref) {
   const videoElementRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
@@ -68,6 +79,7 @@ export const VideoInterviewRoom = forwardRef<
   const recordingIdRef = useRef<number | null>(null)
   const nextChunkIndexRef = useRef(0)
   const recordingMimeRef = useRef('video/webm')
+  const recordingStartedAtRef = useRef<number | null>(null)
   const [sharedStream, setSharedStream] = useState<MediaStream | null>(null)
   const [cameraError, setCameraError] = useState('')
   const [microphoneError, setMicrophoneError] = useState('')
@@ -80,6 +92,7 @@ export const VideoInterviewRoom = forwardRef<
     useState<InterviewVideoRecordingState | null>(null)
   const [consentChecked, setConsentChecked] = useState(false)
   const [capturing, setCapturing] = useState(false)
+  const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [uploading, setUploading] = useState(false)
   const [pendingChunkCount, setPendingChunkCount] = useState(0)
   const [panelRefreshKey, setPanelRefreshKey] = useState(0)
@@ -144,6 +157,18 @@ export const VideoInterviewRoom = forwardRef<
       videoElementRef.current.srcObject = sharedStream
     }
   }, [sharedStream])
+
+  useEffect(() => {
+    if (!capturing) return
+    const timer = window.setInterval(() => {
+      const startedAt = recordingStartedAtRef.current
+      if (startedAt === null) return
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000)
+      setRecordingSeconds(elapsed)
+      if (elapsed >= VIDEO_MAX_DURATION_SECONDS) recorderRef.current?.stop()
+    }, 500)
+    return () => window.clearInterval(timer)
+  }, [capturing])
 
   const checkDevices = async () => {
     setRoomError('')
@@ -314,6 +339,8 @@ export const VideoInterviewRoom = forwardRef<
       }
       recorder.onstop = () => setCapturing(false)
       recorderRef.current = recorder
+      recordingStartedAtRef.current = Date.now()
+      setRecordingSeconds(0)
       recorder.start(5000)
       setCapturing(true)
       setRoomError('')
@@ -328,6 +355,19 @@ export const VideoInterviewRoom = forwardRef<
   const stopRecording = () => {
     const recorder = recorderRef.current
     if (recorder && recorder.state !== 'inactive') recorder.stop()
+  }
+
+  const deleteSavedRecordingForRetake = async () => {
+    const recording = recordingConsentState?.recording
+    if (!recording || recording.status !== 'AVAILABLE') return
+    if (!window.confirm('Delete this private recording so you can record a new take?')) return
+    setRoomError('')
+    try {
+      await deleteInterviewVideoRecording(sessionId, recording.id)
+      await refreshRecordingState()
+    } catch {
+      setRoomError('The saved recording could not be deleted for retaking. Please retry.')
+    }
   }
 
   const retryPendingUploads = async () => {
@@ -373,7 +413,7 @@ export const VideoInterviewRoom = forwardRef<
   return (
     <div className="space-y-4">
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)]">
-        <section aria-label="Video device check" className="space-y-3 rounded-xl border border-slate-200 bg-slate-950 p-4 text-white">
+        <section aria-label="Video device check" className="order-2 space-y-3 rounded-xl border border-slate-200 bg-slate-950 p-4 text-white lg:order-1">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-semibold">Your camera</h2>
             <Button type="button" variant="outline" size="sm" onClick={() => void checkDevices()}>Check devices</Button>
@@ -403,15 +443,23 @@ export const VideoInterviewRoom = forwardRef<
           {microphoneError && <p role="alert" className="text-sm text-amber-200">{microphoneError}</p>}
         </section>
 
-        <section aria-label="Interviewer and question" className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
-          <div className="flex items-center gap-3">
-            <div role="img" aria-label="Static interviewer avatar" className="flex h-12 w-12 items-center justify-center rounded-full bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-200">
-              <UserRound aria-hidden="true" />
-            </div>
+        <section aria-label="Interviewer and question" className="order-1 space-y-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900 lg:order-2">
+          <div className="text-center">
             <div>
               <h2 className="font-semibold text-slate-900 dark:text-white">Interviewer</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">Static avatar · no AI-generated video</p>
             </div>
+            <InterviewerAvatar state={interviewerState} size={180} className="mx-auto mt-4" />
+            <p className="mt-3 font-semibold text-slate-900 dark:text-white">Priya</p>
+            <p className="text-sm text-slate-500 dark:text-slate-400">AI interviewer</p>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Current question
+            </h3>
+            <p className="mt-2 text-sm leading-6 text-slate-800 dark:text-slate-100">
+              {questionText || 'No current question is available.'}
+            </p>
           </div>
         </section>
       </div>
@@ -461,6 +509,16 @@ export const VideoInterviewRoom = forwardRef<
           <p role="status" className="text-sm text-amber-950 dark:text-amber-100">
             A saved segment is waiting to be finalized. This can happen after a refresh or interruption; uploaded chunks are preserved.
           </p>
+        )}
+        {capturing && (
+          <p role="timer" aria-label="Video recording time" className="self-center text-sm font-semibold text-slate-700 dark:text-slate-200">
+            Recording {Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, '0')} / 20:00
+          </p>
+        )}
+        {recordingConsentState?.recording?.status === 'AVAILABLE' && (
+          <Button type="button" variant="outline" disabled={uploading} onClick={() => void deleteSavedRecordingForRetake()}>
+            Delete saved take to retake
+          </Button>
         )}
       </section>
 

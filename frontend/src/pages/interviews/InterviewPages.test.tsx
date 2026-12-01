@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,9 +8,11 @@ import { InterviewSessionPage } from './InterviewSessionPage'
 import { InterviewSetupPage } from './InterviewSetupPage'
 import { InterviewStudioPage } from './InterviewStudioPage'
 import { MockTestsLibrary } from '../../components/interviews/MockTestsLibrary'
+import { interviewErrorMessage } from '../../components/interviews/InterviewErrorNotice'
 import * as interviewService from '../../services/interviewService'
 import { confirmAction, showToast } from '../../lib/feedback'
 import { ToastProvider } from '../../components/ui/ToastProvider'
+import { useAuthStore } from '../../store/auth'
 import type {
   InterviewEvaluation,
   InterviewQuestion,
@@ -18,6 +20,18 @@ import type {
   InterviewSession,
   InterviewSessionDetail,
 } from '../../types/interview'
+
+describe('interviewErrorMessage', () => {
+  it('explains provider failures while creating personalized questions', () => {
+    expect(interviewErrorMessage({
+      isAxiosError: true,
+      response: {
+        status: 503,
+        data: { detail: 'question_generation_provider_rate_limited' },
+      },
+    })).toBe('All configured AI providers are rate-limited. Please retry shortly.')
+  })
+})
 
 vi.mock('../../services/interviewService', () => ({
   acknowledgeInterviewProctoringConsent: vi.fn(),
@@ -28,6 +42,7 @@ vi.mock('../../services/interviewService', () => ({
   getInterviewAnswers: vi.fn(),
   getInterviewReport: vi.fn(),
   getInterviewVideoRecordingPolicy: vi.fn(),
+  getInterviewVideoRecordingState: vi.fn(),
   getInterviewSession: vi.fn(),
   getMockTest: vi.fn(),
   getMockTestRecommendation: vi.fn(),
@@ -131,6 +146,12 @@ function makeQuestion(overrides: Partial<InterviewQuestion> = {}): InterviewQues
 function makeReport(overrides: Partial<InterviewReport> = {}): InterviewReport {
   return {
     session_id: 17,
+    session_type: 'PRACTICE',
+    interview_mode: 'TEXT',
+    practice_context: { role: 'Backend Engineer', level: 'ENTRY', interview_type: 'TECHNICAL', skills: ['Python'] },
+    created_at: '2026-11-18T10:00:00Z',
+    duration_seconds: 300,
+    is_legacy: false,
     status: 'COMPLETED',
     overall_score: 76,
     rubric_scores: {
@@ -141,7 +162,19 @@ function makeReport(overrides: Partial<InterviewReport> = {}): InterviewReport {
       structure: 8,
     },
     answer_count: 1,
+    evaluated_count: 1,
+    not_evaluated_count: 0,
     summary: 'Feedback is ready for one answer.',
+    top_strengths: ['Clear reasoning'],
+    top_improvements: ['Add a measurable result'],
+    next_steps: ['Practice concise examples.'],
+    technical_score: 72,
+    communication_score: 80,
+    problem_solving_score: 68,
+    verdict: 'Hire',
+    weaknesses: ['Include measurable results'],
+    study_plan: ['Practice the STAR structure.'],
+    delivery_feedback: [],
     failure_code: null,
     evaluations: [{
       question_id: 22,
@@ -218,6 +251,15 @@ beforeEach(() => {
     retention_days: 30,
     storage_backend: 'local',
   })
+  vi.mocked(interviewService.getInterviewVideoRecordingState).mockResolvedValue({
+    required_consent_version: '2026-11-v1',
+    video_storage_consent: false,
+    retention_days: 30,
+    storage_backend: 'local',
+    consent: null,
+    recording: null,
+    recordings: [],
+  })
   vi.mocked(interviewService.setInterviewVideoStorageConsent).mockResolvedValue()
   vi.mocked(interviewService.listMockTestAttempts).mockResolvedValue([])
   vi.mocked(interviewService.getMockTestRecommendation).mockResolvedValue({
@@ -239,6 +281,7 @@ beforeEach(() => {
     submitted_at: new Date().toISOString(),
     evaluation_status: 'COMPLETED',
     failure_code: null,
+    interviewer_response: 'Thanks, that gives me useful context.',
     evaluation,
   }])
   vi.mocked(interviewService.getInterviewSession).mockResolvedValue(makeDetail())
@@ -275,7 +318,7 @@ afterEach(() => {
 })
 
 describe('Interview Studio setup', () => {
-  it('creates an attempt once and opens the explicit proctoring-consent screen', async () => {
+  it('creates a practice attempt once and starts without proctoring consent', async () => {
     vi.mocked(interviewService.getInterviewSession).mockResolvedValue(
       makeDetail('CREATED', { proctoring_consent_acknowledged: false }),
     )
@@ -284,10 +327,11 @@ describe('Interview Studio setup', () => {
     fireEvent.click(await screen.findByLabelText(/my interview answers may be sent to any AI provider configured/))
     fireEvent.click(screen.getByRole('button', { name: 'Start mock test' }))
 
-    expect(await screen.findByText('Proctoring consent')).toBeInTheDocument()
+    expect(await screen.findByText('Tell me about a project you contributed to.')).toBeInTheDocument()
     expect(interviewService.listMockTestAttempts).toHaveBeenCalledWith(mockTest.id)
     expect(interviewService.createMockTestAttempt).toHaveBeenCalledTimes(1)
-    expect(interviewService.startInterviewSession).not.toHaveBeenCalled()
+    expect(interviewService.acknowledgeInterviewProctoringConsent).not.toHaveBeenCalled()
+    expect(interviewService.startInterviewSession).toHaveBeenCalledWith(29)
   })
 
   it('resumes a matching unstarted attempt instead of creating a duplicate', async () => {
@@ -310,13 +354,16 @@ describe('Interview Studio setup', () => {
     fireEvent.click(await screen.findByLabelText(/my interview answers may be sent to any AI provider configured/))
     fireEvent.click(screen.getByRole('button', { name: 'Start mock test' }))
 
-    expect(await screen.findByText('Proctoring consent')).toBeInTheDocument()
+    expect(await screen.findByText('Tell me about a project you contributed to.')).toBeInTheDocument()
     expect(interviewService.createMockTestAttempt).not.toHaveBeenCalled()
   })
 
   it('requires consent and starts a Technical Video interview', async () => {
     vi.mocked(interviewService.getInterviewSession)
-      .mockResolvedValueOnce(makeDetail('CREATED', { proctoring_consent_acknowledged: false }))
+      .mockResolvedValueOnce(makeDetail('CREATED', {
+        session_type: 'ASSESSMENT',
+        proctoring_consent_acknowledged: false,
+      }))
       .mockResolvedValue(makeDetail('IN_PROGRESS'))
     renderInterviewPage('/interview-studio/setup')
     const startButton = screen.getByRole('button', { name: 'Start interview' })
@@ -326,8 +373,10 @@ describe('Interview Studio setup', () => {
     fireEvent.change(screen.getByLabelText(/Number of questions/), { target: { value: '10' } })
     expect(screen.getByRole('radio', { name: /Video/ })).toBeChecked()
 
-    expect(screen.getByText(/Get hints and coaching feedback after each answer/)).toBeInTheDocument()
+    expect(screen.getByText(/Scores stay private until your report/)).toBeInTheDocument()
     expect(screen.getByText(/No hints or feedback during the interview/)).toBeInTheDocument()
+    expect(screen.getByLabelText('Role')).toHaveValue('Software Engineer')
+    expect(screen.getByLabelText('Experience level')).toHaveValue('INTERN')
     fireEvent.click(screen.getByRole('radio', { name: /Assessment/ }))
     fireEvent.click(screen.getByLabelText(/may be sent to any AI provider configured/))
     fireEvent.click(screen.getByLabelText(/I consent to proctoring/))
@@ -340,6 +389,12 @@ describe('Interview Studio setup', () => {
       category: 'TECHNICAL',
       question_count: 10,
       interview_mode: 'VIDEO',
+      practice_context: {
+        role: 'Software Engineer',
+        level: 'INTERN',
+        interview_type: 'TECHNICAL',
+        skills: [],
+      },
       consent_acknowledged: true,
       video_storage_consent: false,
     })
@@ -354,17 +409,16 @@ describe('Interview Studio setup', () => {
     })
     renderInterviewPage('/interview-studio/setup')
     fireEvent.click(screen.getByLabelText(/may be sent to any AI provider configured/))
-    fireEvent.click(screen.getByLabelText(/I consent to proctoring/))
     fireEvent.click(screen.getByRole('button', { name: 'Start interview' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('limit of five interview sessions today')
   })
 
-  it('creates a Video session only after video consent is acknowledged', async () => {
+  it('creates a Practice video session without proctoring consent', async () => {
     renderInterviewPage('/interview-studio/setup')
     const startButton = screen.getByRole('button', { name: 'Start interview' })
     expect(startButton).toBeDisabled()
     fireEvent.click(screen.getByLabelText(/may be sent to any AI provider configured/))
-    fireEvent.click(screen.getByLabelText(/I consent to proctoring/))
+    expect(screen.queryByLabelText(/I consent to proctoring/)).not.toBeInTheDocument()
     expect(startButton).toBeEnabled()
     fireEvent.click(startButton)
 
@@ -374,6 +428,45 @@ describe('Interview Studio setup', () => {
       category: 'TECHNICAL',
       question_count: 5,
       interview_mode: 'VIDEO',
+      practice_context: {
+        role: 'Software Engineer',
+        level: 'INTERN',
+        interview_type: 'TECHNICAL',
+        skills: [],
+      },
+      consent_acknowledged: true,
+      video_storage_consent: false,
+    })
+  })
+
+  it('creates a personalized voice-practice session without proctoring consent', async () => {
+    renderInterviewPage('/interview-studio/setup')
+    expect(screen.getByRole('option', { name: 'HR' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Technical' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Mixed' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Role'), { target: { value: 'Data Analyst' } })
+    fireEvent.change(screen.getByLabelText('Experience level'), { target: { value: 'JUNIOR' } })
+    fireEvent.change(screen.getByLabelText('Skills (comma-separated, up to 10)'), {
+      target: { value: 'SQL, Python' },
+    })
+    fireEvent.change(screen.getByLabelText('Interview type'), { target: { value: 'HR' } })
+    fireEvent.click(screen.getByRole('radio', { name: /Voice/ }))
+    fireEvent.click(screen.getByLabelText(/may be sent to any AI provider configured/))
+    expect(screen.queryByLabelText(/I consent to proctoring/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Start interview' }))
+
+    await screen.findByText('Tell me about a project you contributed to.')
+    expect(interviewService.createInterviewSession).toHaveBeenCalledWith({
+      session_type: 'PRACTICE',
+      category: 'HR',
+      question_count: 5,
+      interview_mode: 'VOICE',
+      practice_context: {
+        role: 'Data Analyst',
+        level: 'JUNIOR',
+        interview_type: 'HR',
+        skills: ['SQL', 'Python'],
+      },
       consent_acknowledged: true,
       video_storage_consent: false,
     })
@@ -381,7 +474,10 @@ describe('Interview Studio setup', () => {
 
   it('requires proctoring consent before starting a direct text session', async () => {
     vi.mocked(interviewService.getInterviewSession)
-      .mockResolvedValueOnce(makeDetail('CREATED', { proctoring_consent_acknowledged: false }))
+      .mockResolvedValueOnce(makeDetail('CREATED', {
+        session_type: 'ASSESSMENT',
+        proctoring_consent_acknowledged: false,
+      }))
       .mockResolvedValue(makeDetail('IN_PROGRESS'))
     renderInterviewPage('/interview-studio/session/17')
 
@@ -396,7 +492,10 @@ describe('Interview Studio setup', () => {
 
   it('offers retry and continue actions when session start fails', async () => {
     vi.mocked(interviewService.getInterviewSession).mockResolvedValue(
-      makeDetail('CREATED', { proctoring_consent_acknowledged: false }),
+      makeDetail('CREATED', {
+        session_type: 'ASSESSMENT',
+        proctoring_consent_acknowledged: false,
+      }),
     )
     vi.mocked(interviewService.acknowledgeInterviewProctoringConsent).mockResolvedValue()
     vi.mocked(interviewService.startInterviewSession).mockRejectedValue({
@@ -416,6 +515,90 @@ describe('Interview Studio setup', () => {
 })
 
 describe('Interview session flow', () => {
+  it('greets the authenticated student by name as Priya', async () => {
+    const previousSession = useAuthStore.getState().session
+    act(() => {
+      useAuthStore.setState({
+        session: {
+          accessToken: 'test-access-token',
+          refreshToken: 'test-refresh-token',
+          role: 'STUDENT',
+          name: 'Ada Lovelace',
+        },
+      })
+    })
+
+    try {
+      renderInterviewPage('/interview-studio/session/17')
+      expect(
+        await screen.findByText(/Hi Ada Lovelace, I’m Priya, your interviewer/),
+      ).toBeInTheDocument()
+      expect(
+        await screen.findByRole('heading', {
+          name: 'Tell me about a project you contributed to.',
+        }),
+      ).toBeInTheDocument()
+    } finally {
+      act(() => useAuthStore.setState({ session: previousSession }))
+    }
+  })
+
+  it('does not show proctoring consent or warning UI for a practice session', async () => {
+    vi.mocked(interviewService.getInterviewSession).mockResolvedValue(
+      makeDetail('CREATED', { proctoring_consent_acknowledged: false }),
+    )
+    vi.mocked(interviewService.getNextInterviewQuestion).mockResolvedValue({
+      session_status: 'IN_PROGRESS',
+      question: makeQuestion(),
+      question_limit_reached: false,
+    })
+    vi.mocked(interviewService.startInterviewSession).mockResolvedValue(makeSession())
+
+    renderInterviewPage('/interview-studio/session/17')
+
+    expect(await screen.findByText('Tell me about a project you contributed to.')).toBeInTheDocument()
+    expect(screen.queryByText('Proctoring consent')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Proctored session/)).not.toBeInTheDocument()
+    expect(interviewService.acknowledgeInterviewProctoringConsent).not.toHaveBeenCalled()
+  })
+
+  it('lets a student advance after a practice evaluation fails', async () => {
+    vi.mocked(interviewService.getNextInterviewQuestion)
+      .mockResolvedValueOnce({
+        session_status: 'IN_PROGRESS',
+        question: makeQuestion(),
+        question_limit_reached: false,
+      })
+      .mockResolvedValueOnce({
+        session_status: 'IN_PROGRESS',
+        question: makeQuestion({
+          id: 23,
+          position: 2,
+          prompt: 'What would you improve next?',
+          hint: null,
+          is_follow_up: true,
+        }),
+        question_limit_reached: false,
+      })
+    vi.mocked(interviewService.submitInterviewAnswer).mockResolvedValue({
+      answer_id: 91,
+      evaluation_status: 'FAILED',
+      failure_code: 'invalid_response',
+      evaluation: null,
+    })
+
+    renderInterviewPage('/interview-studio/session/17')
+
+    await screen.findByText('Tell me about a project you contributed to.')
+    fireEvent.change(screen.getByLabelText('Your answer'), {
+      target: { value: 'I planned a small project and shared the outcome.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }))
+    expect(await screen.findByRole('button', { name: 'Next question' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Next question' }))
+    expect(await screen.findByText('What would you improve next?')).toBeInTheDocument()
+  })
+
   it('keeps one sticky question card visible and focuses the answer input', async () => {
     renderInterviewPage('/interview-studio/session/17')
     const prompt = 'Tell me about a project you contributed to.'
@@ -431,7 +614,27 @@ describe('Interview session flow', () => {
     expect(expand).toHaveAttribute('aria-expanded', 'true')
   })
 
-  it('shows Practice hint and feedback, permits resubmission, and advances to a follow-up', async () => {
+  it('renders Priya’s avatar and current question in the video interviewer card with End interview', async () => {
+    vi.mocked(interviewService.getInterviewSession).mockResolvedValue(
+      makeDetail('IN_PROGRESS', { interview_mode: 'VIDEO' }),
+    )
+    renderInterviewPage('/interview-studio/session/17')
+
+    const interviewerCard = await screen.findByRole('region', { name: 'Interviewer and question' })
+    expect(within(interviewerCard).getByRole('img', { name: 'Priya, your AI interviewer' })).toBeInTheDocument()
+    expect(within(interviewerCard).getByText('Priya')).toBeInTheDocument()
+    expect(within(interviewerCard).getByText('AI interviewer')).toBeInTheDocument()
+    expect(within(interviewerCard).getByText('Tell me about a project you contributed to.')).toBeInTheDocument()
+    expect(screen.getByText('Priya is speaking')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'End interview' })).toBeInTheDocument()
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Transcript / your answer' }), {
+      target: { value: 'I worked through a project with my team.' },
+    })
+    expect(screen.getByText('Priya is listening')).toBeInTheDocument()
+  })
+
+  it('shows Priya’s reaction without scores, permits resubmission, and advances to a follow-up', async () => {
     vi.mocked(interviewService.getNextInterviewQuestion)
       .mockResolvedValueOnce({
         session_status: 'IN_PROGRESS',
@@ -450,8 +653,31 @@ describe('Interview session flow', () => {
         question_limit_reached: false,
       })
     vi.mocked(interviewService.submitInterviewAnswer)
-      .mockResolvedValueOnce({ answer_id: 91, evaluation_status: 'COMPLETED', failure_code: null, evaluation })
-      .mockResolvedValueOnce({ answer_id: 92, evaluation_status: 'COMPLETED', failure_code: null, evaluation })
+      .mockResolvedValueOnce({ answer_id: 91, evaluation_status: 'PENDING', failure_code: null, evaluation: null })
+      .mockResolvedValueOnce({ answer_id: 92, evaluation_status: 'PENDING', failure_code: null, evaluation: null })
+    vi.mocked(interviewService.getInterviewAnswers)
+      .mockResolvedValueOnce([{
+        answer_id: 91,
+        question_id: 22,
+        position: 1,
+        answer_text: 'First answer.',
+        submitted_at: new Date().toISOString(),
+        evaluation_status: 'COMPLETED',
+        failure_code: null,
+        interviewer_response: 'Thanks, that gives me useful context.',
+        evaluation,
+      }])
+      .mockResolvedValueOnce([{
+        answer_id: 92,
+        question_id: 22,
+        position: 1,
+        answer_text: 'Improved answer.',
+        submitted_at: new Date().toISOString(),
+        evaluation_status: 'COMPLETED',
+        failure_code: null,
+        interviewer_response: 'That is a stronger example.',
+        evaluation,
+      }])
 
     renderInterviewPage('/interview-studio/session/17')
     expect(await screen.findByText('Tell me about a project you contributed to.')).toBeInTheDocument()
@@ -459,12 +685,14 @@ describe('Interview session flow', () => {
     expect(screen.queryByRole('region', { name: 'Interview feedback' })).not.toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Your answer'), { target: { value: 'I planned the project and presented the result.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }))
-    expect(await screen.findByRole('region', { name: 'Interview feedback' })).toBeInTheDocument()
+    expect(await screen.findByText('Thanks, that gives me useful context.')).toBeInTheDocument()
+    expect(screen.queryByText('Clear answer with a relevant example.')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Resubmit answer' })).toBeEnabled()
 
     fireEvent.change(screen.getByLabelText('Your answer'), { target: { value: 'I planned, tested, and documented the project.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Resubmit answer' }))
     await waitFor(() => expect(interviewService.submitInterviewAnswer).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText('That is a stronger example.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Next question' }))
     expect(await screen.findByText('What would you improve next?')).toBeInTheDocument()
     expect(screen.getByText(/Follow-up/)).toBeInTheDocument()
@@ -510,9 +738,9 @@ describe('Interview session flow', () => {
       expect(screen.getByLabelText('Your answer')).toBeDisabled()
     })
     await act(async () => {
-      resolveSubmission?.({ answer_id: 91, evaluation_status: 'COMPLETED', failure_code: null, evaluation })
+      resolveSubmission?.({ answer_id: 91, evaluation_status: 'PENDING', failure_code: null, evaluation: null })
     })
-    expect(await screen.findByRole('region', { name: 'Interview feedback' })).toBeInTheDocument()
+    expect(await screen.findByText('Thanks, that gives me useful context.')).toBeInTheDocument()
   })
 
   it('shows a service error and retries loading after a 5xx response', async () => {
@@ -578,6 +806,28 @@ describe('Interview session flow', () => {
 })
 
 describe('Interview report and history', () => {
+  it.each([
+    ['BEHAVIORAL', 'HR'],
+    ['MIXED', 'Mixed'],
+  ] as const)('displays legacy %s as %s in reports', async (savedType, label) => {
+    const practiceContext = {
+      role: 'Backend Engineer',
+      level: 'ENTRY' as const,
+      interview_type: savedType,
+      skills: ['Python'],
+    }
+    vi.mocked(interviewService.getInterviewSession).mockResolvedValue(
+      makeDetail('COMPLETED', { practice_context: practiceContext }),
+    )
+    vi.mocked(interviewService.getInterviewReport).mockResolvedValue(
+      makeReport({ practice_context: practiceContext }),
+    )
+    renderInterviewPage('/interview-studio/report/17')
+
+    expect(await screen.findByText('Interview type')).toBeInTheDocument()
+    expect(screen.getByText('Interview type').parentElement).toHaveTextContent(label)
+  })
+
   it('shows actionable provider setup errors without exposing the technical code', async () => {
     vi.mocked(interviewService.getInterviewSession).mockResolvedValue(
       makeDetail('EVALUATION_FAILED'),
@@ -644,9 +894,13 @@ describe('Interview report and history', () => {
     vi.mocked(interviewService.getInterviewSession).mockResolvedValue(makeDetail('COMPLETED'))
     renderInterviewPage('/interview-studio/report/17')
     expect(await screen.findByText('76')).toBeInTheDocument()
-    expect(screen.getByText('Overall score').parentElement).toHaveTextContent('76/100')
-    expect(screen.getByText('Study suggestions')).toBeInTheDocument()
-    expect(screen.getByText('Study suggestions').parentElement?.textContent).toContain('Add a measurable result')
+    expect(screen.getAllByText(/Practice \/ Mock/).length).toBeGreaterThan(0)
+    expect(screen.getByText('Practice score').parentElement).toHaveTextContent('76/100')
+    expect(screen.getByText('Hire · practice verdict')).toBeInTheDocument()
+    const scoreBreakdown = screen.getByLabelText('Practice score breakdown')
+    expect(within(scoreBreakdown).getByText('Technical').parentElement).toHaveTextContent('72/100')
+    expect(screen.getByText('Personalized study plan').parentElement?.textContent)
+      .toContain('Practice the STAR structure.')
   })
 
   it('shows pending status with refresh and expired status without requesting a report', async () => {
@@ -719,8 +973,8 @@ describe('Interview report and history', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Retake interview 17' })[0])
     expect(await screen.findByRole('heading', { name: 'Set up your retake' })).toBeInTheDocument()
     expect(interviewService.getInterviewSession).toHaveBeenCalledWith(17)
-    expect(screen.getByLabelText('Category')).toHaveValue('TECHNICAL')
-    expect(screen.getByRole('radio', { name: /Video/ })).toBeChecked()
+    expect(screen.getByLabelText('Interview type')).toHaveValue('TECHNICAL')
+    expect(screen.getByRole('radio', { name: /Text/ })).toBeChecked()
     expect(screen.getByLabelText(/Number of questions/)).toHaveValue('10')
 
     cleanup()

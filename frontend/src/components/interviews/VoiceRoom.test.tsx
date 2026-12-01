@@ -102,6 +102,7 @@ describe('VoiceRoom', () => {
       onBusyChange={() => undefined}
     />)
 
+    fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
     fireEvent.click(screen.getByRole('button', { name: /Test microphone/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent(/Microphone access was denied/)
     expect(screen.getByLabelText('Transcript / your answer')).toBeInTheDocument()
@@ -122,6 +123,7 @@ describe('VoiceRoom', () => {
       onBusyChange={() => undefined}
     />)
 
+    fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
     fireEvent.click(screen.getByRole('button', { name: /Record answer/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent(/Audio recording is not supported/)
     fireEvent.click(screen.getByRole('button', { name: /Replay question/ }))
@@ -145,6 +147,7 @@ describe('VoiceRoom', () => {
 
     expect(screen.getByText(/Speech recognition is not supported/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Record answer/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
     fireEvent.click(screen.getByRole('button', { name: /Speak answer/ }))
     expect(screen.getAllByText(/Speech recognition is not supported/)).toHaveLength(2)
     fireEvent.change(screen.getByLabelText('Transcript / your answer'), { target: { value: 'Typed answer.' } })
@@ -167,6 +170,7 @@ describe('VoiceRoom', () => {
     })
     render(<VoiceHarness />)
 
+    fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
     fireEvent.click(screen.getByRole('button', { name: /Record answer/ }))
     await waitFor(() => expect(screen.getByRole('button', { name: /Stop and transcribe/ })).toBeEnabled())
     fireEvent.click(screen.getByRole('button', { name: /Stop and transcribe/ }))

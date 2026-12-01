@@ -5,7 +5,6 @@ import { Button } from '../../components/ui/Button'
 import { Card, CardContent } from '../../components/ui/Card'
 import { Textarea } from '../../components/ui/Textarea'
 import { InterviewErrorNotice, useInterviewError } from '../../components/interviews/InterviewErrorNotice'
-import { InterviewFeedback } from '../../components/interviews/InterviewFeedback'
 import { InterviewPageLayout } from '../../components/interviews/InterviewPageLayout'
 import { ProctorGuard } from '../../components/interviews/ProctorGuard'
 import { VoiceRoom } from '../../components/interviews/VoiceRoom'
@@ -17,6 +16,7 @@ import { InterviewVideoRecordingPanel } from '../../components/interviews/Interv
 import { useToast } from '../../components/ui/ToastProvider'
 import { routes } from '../../lib/routes'
 import { confirmAction, showToast } from '../../lib/feedback'
+import { useAuthStore } from '../../store/auth'
 import {
   retryAfterSecondsFromError,
   studentProviderFailureMessage,
@@ -32,7 +32,6 @@ import {
   submitInterviewAnswer,
 } from '../../services/interviewService'
 import type {
-  InterviewEvaluation,
   InterviewEvaluationStatus,
   InterviewQuestion,
   InterviewSession,
@@ -84,6 +83,8 @@ export function InterviewSessionPage() {
   const sessionId = Number(rawSessionId)
   const navigate = useNavigate()
   const { toast } = useToast()
+  const studentName = useAuthStore((state) =>
+    state.session?.name ?? state.session?.email?.split('@')[0])
   const requestError = useInterviewError()
   const answerInputRef = useRef<HTMLTextAreaElement>(null)
   const videoRoomRef = useRef<VideoInterviewRoomHandle>(null)
@@ -97,9 +98,9 @@ export function InterviewSessionPage() {
   const [currentQuestionAnswered, setCurrentQuestionAnswered] = useState(false)
   const [questionLimitReached, setQuestionLimitReached] = useState(false)
   const [answer, setAnswer] = useState('')
-  const [evaluation, setEvaluation] = useState<InterviewEvaluation | null>(null)
   const [evaluationFailure, setEvaluationFailure] = useState('')
   const [evaluationStatus, setEvaluationStatus] = useState<InterviewEvaluationStatus | null>(null)
+  const [interviewerMessage, setInterviewerMessage] = useState('')
   const [retryWait, setRetryWait] = useState(0)
   const [currentAnswerId, setCurrentAnswerId] = useState<number | null>(null)
   const [error, setError] = useState('')
@@ -141,7 +142,8 @@ export function InterviewSessionPage() {
       setAnsweredCount(detail.answered_question_count)
       if (
         nextSession.status === 'CREATED'
-        && (nextSession.interview_mode === 'VOICE'
+        && (nextSession.session_type === 'PRACTICE'
+          || nextSession.interview_mode === 'VOICE'
           || nextSession.proctoring_consent_acknowledged)
       ) {
         nextSession = await startSessionOnce(sessionId)
@@ -163,9 +165,9 @@ export function InterviewSessionPage() {
       setQuestionLimitReached(next.question_limit_reached)
       setCurrentQuestionAnswered(next.question?.answer_submitted ?? false)
       setAnswer('')
-      setEvaluation(null)
       setEvaluationFailure('')
       setEvaluationStatus(null)
+      setInterviewerMessage('')
       setCurrentAnswerId(null)
       setAudioDurationToken(null)
     } catch (loadError) {
@@ -214,8 +216,9 @@ export function InterviewSessionPage() {
       setQuestionLimitReached(next.question_limit_reached)
       setCurrentQuestionAnswered(next.question?.answer_submitted ?? false)
       setAnswer('')
-      setEvaluation(null)
       setEvaluationFailure('')
+      setEvaluationStatus(null)
+      setInterviewerMessage('')
       setCurrentAnswerId(null)
       setAudioDurationToken(null)
     } catch (nextError) {
@@ -251,9 +254,9 @@ export function InterviewSessionPage() {
       if (!alreadyAnswered) setAnsweredCount((current) => current + 1)
       setCurrentQuestionAnswered(true)
       if (session?.session_type === 'PRACTICE') {
-        setEvaluation(result.evaluation)
         setEvaluationFailure(result.evaluation_status === 'FAILED' ? result.failure_code ?? 'evaluation_failed' : '')
         setEvaluationStatus(result.evaluation_status)
+        setInterviewerMessage('')
         setRetryWait(result.evaluation_status === 'FAILED' ? result.retry_after_seconds ?? 0 : 0)
       } else {
         const next = await getNextInterviewQuestion(sessionId)
@@ -262,8 +265,8 @@ export function InterviewSessionPage() {
         setQuestionLimitReached(next.question_limit_reached)
         setCurrentQuestionAnswered(next.question?.answer_submitted ?? false)
         setAnswer('')
-        setEvaluation(null)
         setEvaluationStatus(null)
+        setInterviewerMessage('')
         setCurrentAnswerId(null)
         setAudioDurationToken(null)
       }
@@ -285,7 +288,8 @@ export function InterviewSessionPage() {
         result.failed ? 'error' : 'info',
       )
       setEvaluationStatus(result.queued ? 'PENDING' : null)
-      setEvaluationFailure(result.failed ? 'evaluation_failed' : '')
+      setEvaluationFailure('')
+      setInterviewerMessage('')
       setRetryWait(0)
     } catch (retryError) {
       setRetryWait(retryAfterSecondsFromError(retryError))
@@ -312,10 +316,10 @@ export function InterviewSessionPage() {
         if (!active) return
         const current = answers.find((item) => item.answer_id === currentAnswerId)
         if (!current) return
-        setEvaluation(current.evaluation)
         setEvaluationFailure(current.evaluation_status === 'FAILED'
           ? current.failure_code ?? 'evaluation_failed'
           : '')
+        setInterviewerMessage(current.interviewer_response ?? '')
         setEvaluationStatus(current.evaluation_status)
       } catch (pollError) {
         if (active) setError(requestError(pollError, routes.interviewSession(sessionId)))
@@ -361,6 +365,12 @@ export function InterviewSessionPage() {
     () => !voiceBusy && !videoBusy,
     [videoBusy, voiceBusy],
   )
+  const practiceSession = session?.session_type === 'PRACTICE'
+  const interviewerState = (answer.trim() && !currentQuestionAnswered && !busy) || voiceBusy || videoBusy
+    ? 'listening'
+    : question
+      ? 'speaking'
+      : 'idle'
 
   if (loading) {
     return <main className="mx-auto w-full max-w-3xl px-4 py-10"><p role="status">Loading your interview…</p></main>
@@ -399,6 +409,8 @@ export function InterviewSessionPage() {
   }
 
   if (
+    !practiceSession
+    &&
     session.status === 'CREATED'
     && (session.interview_mode === 'TEXT' || session.interview_mode === 'VIDEO')
     && !session.proctoring_consent_acknowledged
@@ -459,7 +471,7 @@ export function InterviewSessionPage() {
       description={session.interview_mode === 'VIDEO'
         ? 'Check your devices, answer by voice or text, and opt in separately before any video recording.'
         : session.session_type === 'PRACTICE'
-        ? 'Use the optional hint, answer in your own words, and review coaching feedback.'
+        ? 'Use the optional hint and answer in your own words. Coaching scores stay private until your report.'
         : 'Answer each question once. Hints and feedback are withheld until you finish.'}
       actions={(
         <div className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200">
@@ -468,9 +480,14 @@ export function InterviewSessionPage() {
         </div>
       )}
     >
+      {session.session_type === 'PRACTICE' && (
+        <p className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-sm leading-6 text-indigo-950 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-100">
+          Hi{studentName ? ` ${studentName}` : ''}, I’m Priya, your interviewer. I’ll ask one question at a time and keep your coaching scores private until your practice report.
+        </p>
+      )}
       {error && <InterviewErrorNotice message={error} onRetry={() => void loadSession()} retrying={loading} />}
       <ProctorGuard
-        active={session.status === 'IN_PROGRESS' && (session.interview_mode === 'TEXT' || session.interview_mode === 'VIDEO')}
+        active={!practiceSession && session.status === 'IN_PROGRESS' && (session.interview_mode === 'TEXT' || session.interview_mode === 'VIDEO')}
         sessionId={session.id}
         questionIndex={question?.position ?? null}
         maxViolations={session.proctoring_max_violations}
@@ -491,6 +508,8 @@ export function InterviewSessionPage() {
         <VideoInterviewRoom
           ref={videoRoomRef}
           sessionId={session.id}
+          questionText={question?.prompt ?? null}
+          interviewerState={interviewerState}
           onBusyChange={setVideoBusy}
         >
           {(sharedStream) => question ? (
@@ -512,7 +531,6 @@ export function InterviewSessionPage() {
                   questionText={question.prompt}
                   answer={answer}
                   disabled={busy || (session.session_type === 'ASSESSMENT' && currentQuestionAnswered)}
-                  allowAudioTranscription={false}
                   sharedStream={sharedStream}
                   onAnswerChange={(value) => {
                     setAnswer(value)
@@ -523,7 +541,7 @@ export function InterviewSessionPage() {
                 />
                 <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
                   {session.session_type === 'PRACTICE' && currentQuestionAnswered && (
-                    <Button variant="outline" disabled={busy || voiceBusy || videoBusy} onClick={() => void loadNextQuestion()}>
+                    <Button variant="outline" disabled={busy || voiceBusy || videoBusy || (evaluationStatus !== 'COMPLETED' && evaluationStatus !== 'FAILED')} onClick={() => void loadNextQuestion()}>
                       Next question
                     </Button>
                   )}
@@ -597,7 +615,7 @@ export function InterviewSessionPage() {
 
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               {session.session_type === 'PRACTICE' && currentQuestionAnswered && (
-                <Button variant="outline" disabled={busy || voiceBusy || videoBusy} onClick={() => void loadNextQuestion()}>
+                <Button variant="outline" disabled={busy || voiceBusy || videoBusy || (evaluationStatus !== 'COMPLETED' && evaluationStatus !== 'FAILED')} onClick={() => void loadNextQuestion()}>
                   Next question
                 </Button>
               )}
@@ -616,17 +634,20 @@ export function InterviewSessionPage() {
         </Card>
       )}
 
-      {session.session_type === 'PRACTICE' && evaluation && <InterviewFeedback evaluation={evaluation} />}
       {session.session_type === 'PRACTICE'
-        && !evaluation
         && !evaluationFailure
         && (evaluationStatus === 'PENDING' || evaluationStatus === 'EVALUATING')
         && (
           <div role="status" className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
             <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-amber-700 border-t-transparent dark:border-amber-300 dark:border-t-transparent" aria-hidden="true" />
-            Queued for evaluation...
+            Priya is considering your answer...
           </div>
         )}
+      {session.session_type === 'PRACTICE' && interviewerMessage && (
+        <div role="status" className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-sm leading-6 text-indigo-950 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-100">
+          <span className="font-semibold">Priya: </span>{interviewerMessage}
+        </div>
+      )}
       {session.session_type === 'PRACTICE' && evaluationFailure && (
         <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900 dark:bg-amber-950/30">
           <p role="status" className="text-sm text-amber-950 dark:text-amber-100">

@@ -24,6 +24,7 @@ import { OfferLetterModal } from '../components/modals/OfferLetterModal'
 import { ReviewCompanyModal } from '../components/modals/ReviewCompanyModal'
 import { WelcomeGreeting } from '../components/dashboard/WelcomeGreeting'
 import { ResumeEditorModal } from '../components/resume/ResumeEditorModal'
+import { ResumeParserPanel } from '../components/profile/ResumeParserPanel'
 import { AvatarUploadCard } from '../components/ui/AvatarUploadCard'
 import { PaginationControls } from '../components/ui/PaginationControls'
 import { CardActionButton, CardActions } from '../components/ui/CardActions'
@@ -1878,31 +1879,9 @@ export function StudentProfilePage() {
   const [handlesLoaded, setHandlesLoaded] = useState(false)
   const [handlesError, setHandlesError] = useState(false)
   const [handlesSaving, setHandlesSaving] = useState(false)
-  const [isParsingResume, setIsParsingResume] = useState(false)
-  const [parseSuccessMsg, setParseSuccessMsg] = useState('')
-
-  const handleAutoFillFromResume = async () => {
-    if (!resume) return
-    setIsParsingResume(true)
-    setParseSuccessMsg('')
-    try {
-      const res = await api.post('/profiles/student/resume/apply-parsed')
-      if (res.data?.success) {
-        const fields = res.data.updated_fields || []
-        setParseSuccessMsg(
-          fields.length > 0
-            ? `Extracted from resume: ${fields.join(', ')}`
-            : 'Profile is already in sync with resume'
-        )
-        await loadProfile()
-        setTimeout(() => setParseSuccessMsg(''), 5000)
-      }
-    } catch (err: any) {
-      showToast(err.response?.data?.detail || 'Unable to parse resume. Please ensure a valid PDF is uploaded.', 'error')
-    } finally {
-      setIsParsingResume(false)
-    }
-  }
+  const [resumeConsentAccepted, setResumeConsentAccepted] = useState(
+    () => localStorage.getItem('resume-parser-consent-v1') === 'accepted'
+  )
 
   // Developer Social Proof & Badges State
   const [githubHandle, setGithubHandle] = useState('')
@@ -2186,14 +2165,22 @@ export function StudentProfilePage() {
     const file = e.target.files?.[0]
     if (!file) return
 
-    const validExts = ['.pdf', '.doc', '.docx']
+    if (!resumeConsentAccepted) {
+      showToast('Please review and accept the resume privacy notice before uploading.', 'error')
+      e.target.value = ''
+      return
+    }
+
+    const validExts = ['.pdf', '.docx']
     const ext = '.' + file.name.split('.').pop()?.toLowerCase()
     if (!validExts.includes(ext)) {
-      showToast('Unsupported file format. Please upload PDF, DOC, or DOCX.', 'error')
+      showToast('Unsupported file format. Please upload PDF or DOCX.', 'error')
+      e.target.value = ''
       return
     }
     if (file.size > 5 * 1024 * 1024) {
       showToast('File exceeds 5MB limit.', 'error')
+      e.target.value = ''
       return
     }
 
@@ -2209,6 +2196,7 @@ export function StudentProfilePage() {
       showToast('Failed to upload resume. Please try again.', 'error')
     } finally {
       setUploading(false)
+      e.target.value = ''
     }
   }
 
@@ -2750,7 +2738,7 @@ export function StudentProfilePage() {
           <Card className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <CardHeader>
               <CardTitle>Resume Document</CardTitle>
-              <CardDescription>Upload your latest resume (PDF, DOC, DOCX up to 5MB).</CardDescription>
+              <CardDescription>Upload your latest resume (PDF or DOCX up to 5MB).</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               {resumeLoading ? (
@@ -2792,22 +2780,6 @@ export function StudentProfilePage() {
                     </Button>
                   </div>
 
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="w-full text-xs text-indigo-700 dark:text-indigo-300 bg-indigo-50/60 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/60"
-                    onClick={handleAutoFillFromResume}
-                    isLoading={isParsingResume}
-                    leftIcon={<Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />}
-                  >
-                    Auto-Fill Profile from Resume
-                  </Button>
-                  {parseSuccessMsg && (
-                    <p className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px] font-medium text-center">
-                      {parseSuccessMsg}
-                    </p>
-                  )}
                 </div>
 
               ) : (
@@ -2834,7 +2806,7 @@ export function StudentProfilePage() {
                 <label className="block">
                   <input
                     type="file"
-                    accept=".pdf,.doc,.docx"
+                    accept=".pdf,.docx"
                     onChange={handleFileUpload}
                     disabled={uploading}
                     className="hidden"
@@ -2855,6 +2827,26 @@ export function StudentProfilePage() {
                   </Button>
                 </label>
               </div>
+              <ResumeParserPanel
+                key={resume?.id ?? 'no-resume'}
+                resume={resume}
+                profile={{
+                  full_name: watch('full_name'),
+                  bio: watch('bio'),
+                  skills: watch('skills'),
+                  university: watch('university'),
+                  major: watch('major'),
+                  graduation_year: watch('graduation_year'),
+                  github_username: githubHandle,
+                }}
+                consentAccepted={resumeConsentAccepted}
+                onConsentChange={(accepted) => {
+                  setResumeConsentAccepted(accepted)
+                  if (accepted) localStorage.setItem('resume-parser-consent-v1', 'accepted')
+                  else localStorage.removeItem('resume-parser-consent-v1')
+                }}
+                onNotice={(message, type) => showToast(message, type)}
+              />
             </CardContent>
           </Card>
         </div>

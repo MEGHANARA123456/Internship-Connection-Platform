@@ -75,6 +75,7 @@ export function isRouteAllowedForRole(role: string | null | undefined, path: str
     pathname.startsWith('/applications/') ||
     pathname === routes.studentProfile ||
     pathname === '/profile/student' ||
+    pathname === routes.studentResumeReview ||
     pathname.startsWith('/skills/')
   ) {
     return normalizedRole === 'STUDENT'

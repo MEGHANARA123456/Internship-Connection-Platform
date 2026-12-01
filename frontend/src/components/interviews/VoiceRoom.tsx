@@ -20,6 +20,8 @@ interface VoiceRoomProps {
 }
 
 const ANSWER_LIMIT = 5000
+const AUDIO_MAX_BYTES = 10 * 1024 * 1024
+const AUDIO_MAX_DURATION_SECONDS = 180
 
 interface SpeechRecognitionEventLike extends Event {
   resultIndex: number
@@ -121,6 +123,8 @@ export function VoiceRoom({
   const [speechNotice, setSpeechNotice] = useState('')
   const [meterLevel, setMeterLevel] = useState(0)
   const [clipDuration, setClipDuration] = useState<number | null>(null)
+  const [recordingSeconds, setRecordingSeconds] = useState(0)
+  const [voiceConsent, setVoiceConsent] = useState(false)
   const [muted, setMuted] = useState(false)
   const [speaking, setSpeaking] = useState(false)
   const [listeningForAnswer, setListeningForAnswer] = useState(false)
@@ -133,6 +137,7 @@ export function VoiceRoom({
   const animationRef = useRef<number | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const blobRef = useRef<Blob | null>(null)
+  const recordingStartedAtRef = useRef<number | null>(null)
 
   useEffect(() => {
     answerRef.current?.focus({ preventScroll: true })
@@ -200,6 +205,11 @@ export function VoiceRoom({
   }, [sharedStream, startMeter])
 
   const transcribe = useCallback(async (blob: Blob) => {
+    if (blob.size > AUDIO_MAX_BYTES) {
+      setError('This clip exceeds the upload size limit. Re-record a shorter answer.')
+      setRecorderStatus('ready')
+      return
+    }
     setRecorderStatus('processing')
     onBusyChange(true)
     setError('')
@@ -216,6 +226,18 @@ export function VoiceRoom({
       onBusyChange(false)
     }
   }, [onAnswerChange, onBusyChange, onDurationTokenChange, questionId, sessionId])
+
+  useEffect(() => {
+    if (recorderStatus !== 'recording') return
+    const timer = window.setInterval(() => {
+      const startedAt = recordingStartedAtRef.current
+      if (startedAt === null) return
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000)
+      setRecordingSeconds(elapsed)
+      if (elapsed >= AUDIO_MAX_DURATION_SECONDS) recorderRef.current?.stop()
+    }, 250)
+    return () => window.clearInterval(timer)
+  }, [recorderStatus])
 
   const stopTracks = useCallback(() => {
     if (streamRef.current && streamRef.current !== sharedStream) {
@@ -259,6 +281,10 @@ export function VoiceRoom({
   }, [stopTracks])
 
   const startRecording = async () => {
+    if (!voiceConsent) {
+      setError('Confirm the voice recording and transcription notice before recording.')
+      return
+    }
     const stream = streamRef.current ?? await requestMicrophone()
     if (!stream) return
     if (typeof MediaRecorder === 'undefined') {
@@ -285,6 +311,7 @@ export function VoiceRoom({
       blobRef.current = null
       onDurationTokenChange(null)
       setClipDuration(null)
+      setRecordingSeconds(0)
       setError('')
       setMicrophoneNotice('')
       recorder.ondataavailable = (event) => {
@@ -301,6 +328,12 @@ export function VoiceRoom({
           onBusyChange(false)
           return
         }
+        if (blob.size > AUDIO_MAX_BYTES) {
+          setError('This clip exceeds the upload size limit. Re-record a shorter answer.')
+          setRecorderStatus('ready')
+          onBusyChange(false)
+          return
+        }
         blobRef.current = blob
         void transcribe(blob)
       }
@@ -310,6 +343,7 @@ export function VoiceRoom({
         onBusyChange(false)
       }
       recorderRef.current = recorder
+      recordingStartedAtRef.current = Date.now()
       recorder.start()
       onBusyChange(true)
       setRecorderStatus('recording')
@@ -359,6 +393,10 @@ export function VoiceRoom({
 
   const startSpeakingAnswer = () => {
     if (disabled || listeningForAnswer) return
+    if (!voiceConsent) {
+      setError('Confirm the voice recording and transcription notice before using speech recognition.')
+      return
+    }
     const Recognition = getSpeechRecognition()
     if (!Recognition) {
       setSpeechNotice('Speech recognition is not supported in this browser. Type your answer in the transcript box instead.')
@@ -452,13 +490,13 @@ export function VoiceRoom({
               <MicOff className="mr-2 h-4 w-4" aria-hidden="true" /> Stop speaking
             </Button>
           ) : (
-            <Button type="button" variant="outline" size="sm" disabled={disabled || recorderStatus === 'processing'} onClick={startSpeakingAnswer}>
+            <Button type="button" variant="outline" size="sm" disabled={disabled || !voiceConsent || recorderStatus === 'processing'} onClick={startSpeakingAnswer}>
               <Mic className="mr-2 h-4 w-4" aria-hidden="true" /> Speak answer
             </Button>
           )}
           {allowAudioTranscription && (
             <>
-              <Button type="button" variant="outline" size="sm" disabled={disabled || recorderStatus === 'processing'} onClick={() => void requestMicrophone()}>
+              <Button type="button" variant="outline" size="sm" disabled={disabled || !voiceConsent || recorderStatus === 'processing'} onClick={() => void requestMicrophone()}>
                 <Mic className="mr-2 h-4 w-4" aria-hidden="true" /> Test microphone
               </Button>
               {streamRef.current && !sharedStream && (
@@ -466,7 +504,7 @@ export function VoiceRoom({
                   <MicOff className="mr-2 h-4 w-4" aria-hidden="true" /> Release microphone
                 </Button>
               )}
-              <Button type="button" variant="outline" size="sm" disabled={disabled || recorderStatus === 'recording' || recorderStatus === 'paused' || recorderStatus === 'processing'} onClick={() => void startRecording()}>
+              <Button type="button" variant="outline" size="sm" disabled={disabled || !voiceConsent || recorderStatus === 'recording' || recorderStatus === 'paused' || recorderStatus === 'processing'} onClick={() => void startRecording()}>
                 <Mic className="mr-2 h-4 w-4" aria-hidden="true" /> Record answer
               </Button>
             </>
@@ -497,10 +535,28 @@ export function VoiceRoom({
         </div>
       </div>
 
+      <label className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-5 text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
+        <input
+          type="checkbox"
+          checked={voiceConsent}
+          onChange={(event) => setVoiceConsent(event.target.checked)}
+          disabled={disabled || recorderStatus === 'recording' || recorderStatus === 'paused'}
+          className="mt-1"
+        />
+        <span>
+          I consent to microphone capture and transcription for this answer. Recorded audio is sent to the configured speech service and is not stored as a recording; I can review or edit the transcript before submitting.
+        </span>
+      </label>
+
       <div aria-label="Microphone input level" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={meterLevel} className="h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
         <div className="h-full rounded-full bg-emerald-500 transition-[width]" style={{ width: `${meterLevel}%` }} />
       </div>
       {error && <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{error}</p>}
+      {(recorderStatus === 'recording' || recorderStatus === 'paused') && (
+        <p role="timer" aria-label="Voice answer recording time" className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+          Recording {Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, '0')} / 3:00
+        </p>
+      )}
       {speechNotice && <p role="status" className="text-sm text-amber-800 dark:text-amber-200">{speechNotice}</p>}
       {!speechRecognitionSupported && <p role="status" className="text-sm text-amber-800 dark:text-amber-200">Speech recognition is not supported in this browser. Type your answer in the transcript box; no audio will be uploaded.</p>}
 

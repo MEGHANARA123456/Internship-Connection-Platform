@@ -11,7 +11,6 @@ import {
   approveAdminInterviewQuestion,
   createAdminInterviewQuestion,
   createAdminInterviewTest,
-  getAdminInterviewAnalytics,
   getAdminInterviewAudit,
   getAdminInterviewFailures,
   getAdminInterviewProviderStatus,
@@ -25,6 +24,8 @@ import {
   updateAdminInterviewSettings,
   updateAdminInterviewTest,
   type AdminInterviewQuestion,
+  type AdminInterviewFailureCategory,
+  type AdminInterviewFailuresResponse,
   type AdminInterviewProviderStatus,
   type AdminInterviewSettings,
   type AdminInterviewTest,
@@ -81,6 +82,57 @@ function retryAfterSeconds(error: unknown): number {
   return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 3
 }
 
+function httpStatusFromError(error: unknown): number | null {
+  if (typeof error !== 'object' || error === null || !('response' in error)) return null
+  const response = (error as { response?: { status?: unknown } }).response
+  return typeof response?.status === 'number' ? response.status : null
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+function isAdminInterviewFailuresResponse(
+  value: unknown,
+): value is AdminInterviewFailuresResponse {
+  if (
+    !isRecord(value)
+    || !isRecord(value.summary)
+    || !Array.isArray(value.provider_breakdown)
+    || !Array.isArray(value.failures)
+    || !isRecord(value.pagination)
+  ) {
+    return false
+  }
+  const summary = value.summary
+  const pagination = value.pagination
+  const categories = ['missing_key', 'quota', 'timeout', 'bad_model', 'invalid_response', 'other']
+  return (
+    (value.period_days === 7 || value.period_days === 30 || value.period_days === 90)
+    && ['total_sessions', 'successful', 'failed', 'failure_rate', 'average_response_ms', 'interview_failures']
+      .every((key) => typeof summary[key] === 'number')
+    && value.provider_breakdown.every((row) => (
+      isRecord(row)
+      && typeof row.provider === 'string'
+      && typeof row.total === 'number'
+      && typeof row.successful === 'number'
+      && typeof row.failed === 'number'
+    ))
+    && value.failures.every((row) => (
+      isRecord(row)
+      && typeof row.time === 'string'
+      && ['interview', 'chatbot', 'resume'].includes(String(row.feature))
+      && typeof row.provider === 'string'
+      && typeof row.model === 'string'
+      && categories.includes(String(row.error_category))
+      && typeof row.message === 'string'
+    ))
+    && typeof pagination.limit === 'number'
+    && typeof pagination.offset === 'number'
+    && typeof pagination.total === 'number'
+  )
+}
+
 async function cachedAdminRequest<T>(
   queryKey: readonly unknown[],
   queryFn: () => Promise<T>,
@@ -93,25 +145,6 @@ async function cachedAdminRequest<T>(
     staleTime: 30_000,
     retry: false,
   })
-}
-
-function failureReasonLabel(code: string): string {
-  const labels: Record<string, string> = {
-    provider_not_configured: 'AI provider not configured',
-    provider_api_key_missing: 'AI provider not configured',
-    provider_timeout: 'AI provider timed out',
-    provider_rate_limited: 'Rate limit (temporary)',
-    provider_insufficient_quota: 'Insufficient quota or billing',
-    provider_invalid_key: 'Invalid provider API key',
-    provider_model_not_found: 'Configured model not found',
-    provider_rejected_request: 'AI provider rejected the request',
-    provider_unavailable: 'AI provider unavailable',
-    proctoring_violations: 'Proctoring violations',
-    evaluation_failed: 'Evaluation failed',
-    report_failed: 'Report generation failed',
-    provider_failed: 'Provider request failed',
-  }
-  return labels[code] ?? code.replaceAll('_', ' ').replace(/(^|\s)\S/g, (letter) => letter.toUpperCase())
 }
 
 function providerStatusMessage(code: string | null): string {
@@ -129,12 +162,31 @@ function providerStatusMessage(code: string | null): string {
   return code ? messages[code] ?? 'The AI provider is currently unavailable.' : "AI evaluation isn't configured yet."
 }
 
-function usageDateLabel(value: unknown): string {
-  if (typeof value !== 'string') return '—'
-  const date = new Date(`${value}T00:00:00`)
+function failureCategoryLabel(category: AdminInterviewFailureCategory): string {
+  const labels: Record<AdminInterviewFailureCategory, string> = {
+    missing_key: 'Missing key',
+    quota: 'Quota',
+    timeout: 'Timeout',
+    bad_model: 'Bad model',
+    invalid_response: 'Invalid response',
+    other: 'Other',
+  }
+  return labels[category]
+}
+
+function formatFailureTime(value: string): string {
+  const date = new Date(value)
   return Number.isNaN(date.getTime())
     ? '—'
-    : date.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+    : date.toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      })
 }
 
 function auditActionLabel(action: string): string {
@@ -258,12 +310,13 @@ export function InterviewStudioAdminPage() {
   const [providerStatus, setProviderStatus] = useState<AdminInterviewProviderStatus | null>(null)
   const [providerStatusError, setProviderStatusError] = useState('')
   const [providerStatusLoading, setProviderStatusLoading] = useState(false)
-  const [analytics, setAnalytics] = useState<Record<string, unknown> | null>(null)
-  const [failures, setFailures] = useState<Record<string, unknown> | null>(null)
-  const [analyticsError, setAnalyticsError] = useState('')
+  const [failures, setFailures] = useState<AdminInterviewFailuresResponse | null>(null)
   const [failuresError, setFailuresError] = useState('')
-  const [analyticsLoading, setAnalyticsLoading] = useState(false)
   const [failuresLoading, setFailuresLoading] = useState(false)
+  const [usageDays, setUsageDays] = useState<7 | 30 | 90>(30)
+  const [failureProvider, setFailureProvider] = useState('')
+  const [failureCategory, setFailureCategory] = useState<AdminInterviewFailureCategory | ''>('')
+  const [failurePage, setFailurePage] = useState(0)
   const [audit, setAudit] = useState<Array<Record<string, unknown>>>([])
   const [auditAction, setAuditAction] = useState('')
   const [auditHasMore, setAuditHasMore] = useState(false)
@@ -287,39 +340,36 @@ export function InterviewStudioAdminPage() {
     if (seconds > 0) setRetryWait((current) => Math.max(current, seconds))
   }
 
-  const loadAnalytics = useCallback(async (force = false) => {
-    setAnalyticsLoading(true)
-    setAnalyticsError('')
-    try {
-      setAnalytics(await cachedAdminRequest(
-        ['admin-interview-studio', 'analytics'],
-        getAdminInterviewAnalytics,
-        force,
-      ))
-    } catch (loadError) {
-      noteRateLimit(loadError)
-      setAnalyticsError(messageFromError(loadError))
-    } finally {
-      setAnalyticsLoading(false)
-    }
-  }, [])
-
-  const loadFailures = useCallback(async (force = false) => {
+  const loadFailures = useCallback(async () => {
     setFailuresLoading(true)
     setFailuresError('')
+    setFailures(null)
+    const params = {
+      days: usageDays,
+      provider: failureProvider || undefined,
+      error_category: failureCategory || undefined,
+      limit: 25,
+      offset: failurePage * 25,
+    }
     try {
-      setFailures(await cachedAdminRequest(
-        ['admin-interview-studio', 'failures'],
-        getAdminInterviewFailures,
-        force,
-      ))
+      const response = await getAdminInterviewFailures(params)
+      if (!isAdminInterviewFailuresResponse(response)) {
+        setFailuresError('The usage endpoint returned an unexpected response (HTTP 200).')
+        return
+      }
+      setFailures(response)
     } catch (loadError) {
       noteRateLimit(loadError)
-      setFailuresError(messageFromError(loadError))
+      const status = httpStatusFromError(loadError)
+      setFailuresError(
+        status === null
+          ? messageFromError(loadError)
+          : `Could not load LLM usage and failures (HTTP ${status}).`,
+      )
     } finally {
       setFailuresLoading(false)
     }
-  }, [])
+  }, [failureCategory, failurePage, failureProvider, usageDays])
 
   const loadProviderStatus = useCallback(async (force = false) => {
     setProviderStatusLoading(true)
@@ -379,7 +429,6 @@ export function InterviewStudioAdminPage() {
         ))
         void loadProviderStatus()
       } else if (tab === 'analytics') {
-        void loadAnalytics()
         void loadFailures()
       } else {
         const params = { action: auditAction || undefined, limit: 30, offset: 0 }
@@ -394,7 +443,7 @@ export function InterviewStudioAdminPage() {
       noteRateLimit(loadError)
       setError(messageFromError(loadError))
     }
-  }, [tab, search, taxonomy, questionCategory, testCategory, auditAction, loadAnalytics, loadFailures, loadProviderStatus])
+  }, [tab, search, taxonomy, questionCategory, testCategory, auditAction, loadFailures, loadProviderStatus])
 
   useEffect(() => {
     void loadTab()
@@ -418,24 +467,6 @@ export function InterviewStudioAdminPage() {
   useEffect(() => {
     if (notice) toast(notice, { kind: 'success' })
   }, [notice, toast])
-
-  useEffect(() => {
-    if (analyticsError) {
-      toast(analyticsError, {
-        kind: 'error',
-        actions: [{ label: 'Retry', onClick: () => void loadAnalytics(true) }],
-      })
-    }
-  }, [analyticsError, loadAnalytics, toast])
-
-  useEffect(() => {
-    if (failuresError) {
-      toast(failuresError, {
-        kind: 'error',
-        actions: [{ label: 'Retry', onClick: () => void loadFailures(true) }],
-      })
-    }
-  }, [failuresError, loadFailures, toast])
 
   useEffect(() => {
     if (providerStatusError) {
@@ -591,6 +622,7 @@ export function InterviewStudioAdminPage() {
           ariaLabel="Interview question bank"
           rows={visibleQuestions}
           getRowKey={(question) => question.id}
+          scrollable
           emptyState="No matching questions."
           columns={[
             {
@@ -660,7 +692,7 @@ export function InterviewStudioAdminPage() {
           )}
         />
       </section>
-      <form className="h-fit space-y-3 rounded-xl border border-slate-200 p-4 dark:border-slate-800" onSubmit={(event) => void submitQuestion(event)}>
+      <form className="h-fit space-y-3 rounded-xl border border-slate-200 p-4 dark:border-slate-800 lg:sticky lg:top-4 lg:self-start" onSubmit={(event) => void submitQuestion(event)}>
         <h2 className="font-semibold">{editingQuestion === null ? 'Add question' : 'Edit question'}</h2>
         <label className="block text-sm">Seed key<input required disabled={editingQuestion !== null} className={inputClass()} value={questionDraft.seed_key} onChange={(event) => setQuestionDraft({ ...questionDraft, seed_key: event.target.value })} /></label>
         <label className="block text-sm">Category<select className={inputClass()} value={questionDraft.category} onChange={(event) => setQuestionDraft({ ...questionDraft, category: event.target.value })}>{categories.map((value) => <option key={value}>{value}</option>)}</select></label>
@@ -802,128 +834,196 @@ export function InterviewStudioAdminPage() {
   </form>
 
   const renderAnalytics = () => {
-    const evaluationFailures = Array.isArray(failures?.evaluations)
-      ? failures.evaluations as Array<{ code?: string; count?: number }>
-      : []
-    const reportFailures = Array.isArray(failures?.reports)
-      ? failures.reports as Array<{ code?: string; count?: number }>
-      : []
-    const providerFailures = Array.isArray(failures?.provider_failures)
-      ? failures.provider_failures as Array<{ area?: string; code?: string; count?: number }>
-      : []
-    const recentFailures = Array.isArray(failures?.recent_failures)
-      ? failures.recent_failures as Array<{
-          area?: string
-          provider?: string
-          attempt_id?: number | null
-          answer_id?: number | null
-          status_code?: number | null
-          error_type?: string
-          created_at?: string
-        }>
-      : []
-    const failureRows = [
-      ...evaluationFailures.map((failure) => ({ area: 'Evaluation', reason: failureReasonLabel(failure.code ?? 'evaluation_failed'), count: Number(failure.count ?? 0) })),
-      ...reportFailures.map((failure) => ({ area: 'Report', reason: failureReasonLabel(failure.code ?? 'report_failed'), count: Number(failure.count ?? 0) })),
-      ...providerFailures.map((failure) => ({ area: failure.area ?? 'Provider', reason: failureReasonLabel(failure.code ?? 'provider_failed'), count: Number(failure.count ?? 0) })),
-    ]
-    const modeCounts = (analytics?.mode_split ?? {}) as Record<string, number>
-    const dailyRows = Array.isArray(analytics?.daily)
-      ? analytics.daily as Array<{ date?: string; mode?: string; started?: number; completed?: number }>
-      : []
-    const proctoring = (analytics?.proctoring ?? {}) as {
-      violation_count?: number
-      types?: Record<string, number>
-    }
-    const proctoringLabels: Record<string, string> = {
-      FULLSCREEN_EXIT: 'Fullscreen exit',
-      WINDOW_BLUR: 'Window blur',
-      SHORTCUT_ATTEMPT: 'Shortcut attempt',
-      TAB_HIDDEN: 'Tab hidden',
-      COPY_ATTEMPT: 'Copy attempt',
-      PASTE_ATTEMPT: 'Paste attempt',
-    }
+    const summary = failures?.summary
+    const providerRows = failures?.provider_breakdown ?? []
+    const failureRows = failures?.failures ?? []
+    const pagination = failures?.pagination
+    const pageCount = Math.max(1, Math.ceil((pagination?.total ?? 0) / 25))
 
-    return <div className="space-y-5">
-      {analyticsError
-        ? null
-        : analyticsLoading
-          ? <p role="status" className="text-sm text-slate-500">Loading usage data…</p>
-          : analytics && <>
-            {Number(analytics.sessions_started ?? 0) === 0 && <p className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-sm text-slate-500 dark:border-slate-700">No usage data yet.</p>}
-            <section aria-label="Usage summary" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {[
-                ['Total started', Number(analytics.sessions_started ?? 0)],
-                ['Completed', Number(analytics.sessions_completed ?? 0)],
-                ['Failed evaluations', failures ? evaluationFailures.reduce((total, item) => total + Number(item.count ?? 0), 0) : '—'],
-                ['Proctoring violations', Number(proctoring.violation_count ?? 0)],
-              ].map(([label, count]) => <div key={String(label)} className="rounded-xl border border-slate-200 p-4 dark:border-slate-800"><p className="text-xs text-slate-500">{label}</p><strong className="text-xl">{count}</strong></div>)}
-            </section>
-            <section className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <h2 className="font-semibold">Usage by mode</h2>
-              <div className="mt-3 overflow-x-auto">
-                <table aria-label="Usage by mode" className="w-full text-left text-sm">
-                  <thead><tr className="text-xs text-slate-500"><th className="py-2">Mode</th><th className="py-2">Started</th></tr></thead>
-                  <tbody>{[['Text', 'TEXT'], ['Voice', 'VOICE'], ['Video', 'VIDEO']].map(([label, mode]) => <tr key={mode} className="border-t border-slate-100 dark:border-slate-800"><td className="py-2">{label}</td><td className="py-2">{Number(modeCounts[mode] ?? 0)}</td></tr>)}</tbody>
-                </table>
+    return (
+      <div className="space-y-5">
+        <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <h2 className="text-lg font-semibold">LLM usage &amp; failures</h2>
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Period
+                <select
+                  aria-label="Usage period"
+                  className={inputClass()}
+                  value={usageDays}
+                  onChange={(event) => {
+                    setUsageDays(Number(event.target.value) as 7 | 30 | 90)
+                    setFailurePage(0)
+                  }}
+                >
+                  {[7, 30, 90].map((days) => <option key={days} value={days}>{days} days</option>)}
+                </select>
+              </label>
+              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Provider
+                <select
+                  aria-label="Failure provider"
+                  className={inputClass()}
+                  value={failureProvider}
+                  onChange={(event) => {
+                    setFailureProvider(event.target.value)
+                    setFailurePage(0)
+                  }}
+                >
+                  <option value="">All providers</option>
+                  {providerRows.map((row) => <option key={row.provider} value={row.provider}>{row.provider}</option>)}
+                </select>
+              </label>
+              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Error category
+                <select
+                  aria-label="Failure category"
+                  className={inputClass()}
+                  value={failureCategory}
+                  onChange={(event) => {
+                    setFailureCategory(event.target.value as AdminInterviewFailureCategory | '')
+                    setFailurePage(0)
+                  }}
+                >
+                  <option value="">All categories</option>
+                  {(['missing_key', 'quota', 'timeout', 'bad_model', 'invalid_response', 'other'] as const).map((category) => (
+                    <option key={category} value={category}>{failureCategoryLabel(category)}</option>
+                  ))}
+                </select>
+              </label>
+              <Button type="button" variant="secondary" disabled={failuresLoading} onClick={() => void loadFailures()}>
+                Refresh
+              </Button>
+            </div>
+          </div>
+
+          {failuresError && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">
+              <span>{failuresError}</span>
+              <Button type="button" size="sm" variant="secondary" onClick={() => void loadFailures()}>Retry</Button>
+            </div>
+          )}
+          {failuresLoading && !failures && (
+            <div role="status" aria-label="Loading usage and failures" className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                {Array.from({ length: 5 }, (_, index) => (
+                  <div key={index} className="h-20 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+                ))}
               </div>
-            </section>
-            <section className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <h2 className="font-semibold">Daily usage</h2>
-              {dailyRows.length === 0
-                ? <p className="mt-3 text-sm text-slate-500">No data yet.</p>
-                : <div className="mt-3 overflow-x-auto"><table aria-label="Daily usage" className="w-full text-left text-sm">
-                  <thead><tr className="text-xs text-slate-500"><th className="py-2">Date</th><th className="py-2">Mode</th><th className="py-2">Started</th><th className="py-2">Completed</th></tr></thead>
-                  <tbody>{dailyRows.map((row, index) => <tr key={`${row.date}-${row.mode}-${index}`} className="border-t border-slate-100 dark:border-slate-800"><td className="py-2">{usageDateLabel(row.date)}</td><td className="py-2">{String(row.mode ?? '—').replaceAll('_', ' ').toLowerCase().replace(/(^|\s)\S/g, (letter) => letter.toUpperCase())}</td><td className="py-2">{Number(row.started ?? 0)}</td><td className="py-2">{Number(row.completed ?? 0)}</td></tr>)}</tbody>
-                </table></div>}
-            </section>
-            <section aria-label="Aggregated proctoring events" className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <h2 className="font-semibold">Proctoring events</h2>
-              {Object.entries(proctoring.types ?? {}).length === 0
-                ? <p className="mt-3 text-sm text-slate-500">No data yet.</p>
-                : <ul className="mt-3 flex flex-wrap gap-2">{Object.entries(proctoring.types ?? {}).map(([event, count]) => <li key={event} className="rounded-full bg-slate-100 px-3 py-1 text-sm dark:bg-slate-800">{proctoringLabels[event] ?? event.replaceAll('_', ' ').toLowerCase().replace(/(^|\s)\S/g, (letter) => letter.toUpperCase())} {count}</li>)}</ul>}
-              <p className="mt-3 text-xs text-slate-500">Aggregated counts only.</p>
-            </section>
-          </>}
-      {failuresError
-        ? null
-        : failuresLoading
-          ? <p role="status" className="text-sm text-slate-500">Loading failure data…</p>
-          : failures && <section className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-        <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">Failure monitor</h2>{failureRows.length > 0 && <Button variant="secondary" disabled={busy} onClick={() => {
-          if (window.confirm('Retry up to 10 failed evaluations? No student content will be returned.')) {
-            void runMutation(async () => {
-              const result = await retryAdminInterviewFailures()
-              setNotice(`Retry batch: ${result.queued} queued, ${result.evaluated} already evaluated, ${result.failed} still failed.`)
-            }, 'Retry batch queued.')
-          }
-        }}>Retry evaluation batch</Button>}</div>
-        {failureRows.length === 0
-          ? <p className="mt-3 text-sm text-slate-500">No data yet.</p>
-          : <div className="mt-3 overflow-x-auto"><table aria-label="Failure monitor" className="w-full text-left text-sm">
-            <thead><tr className="text-xs text-slate-500"><th className="py-2">Area</th><th className="py-2">Reason</th><th className="py-2">Count</th></tr></thead>
-            <tbody>{failureRows.map((failure, index) => <tr key={`${failure.area}-${failure.reason}-${index}`} className="border-t border-slate-100 dark:border-slate-800"><td className="py-2">{failure.area}</td><td className="py-2">{failure.reason}</td><td className="py-2"><Badge variant="rose">{failure.count}</Badge></td></tr>)}</tbody>
-          </table></div>}
-       {recentFailures.length > 0 && (
-         <div className="mt-4 overflow-x-auto">
-           <table aria-label="Recent provider failures" className="w-full text-left text-sm">
-             <thead><tr className="text-xs text-slate-500"><th className="py-2">Area</th><th className="py-2">Provider</th><th className="py-2">Attempt</th><th className="py-2">Answer</th><th className="py-2">Status</th><th className="py-2">Error</th><th className="py-2">Time</th></tr></thead>
-             <tbody>{recentFailures.map((failure, index) => (
-               <tr key={`${failure.attempt_id}-${failure.answer_id}-${index}`} className="border-t border-slate-100 dark:border-slate-800">
-                 <td className="py-2">{failure.area ?? 'Provider'}</td>
-                 <td className="py-2">{failure.provider ?? 'Unknown'}</td>
-                 <td className="py-2">{failure.attempt_id ?? '—'}</td>
-                 <td className="py-2">{failure.answer_id ?? '—'}</td>
-                 <td className="py-2">{failure.status_code ?? '—'}</td>
-                 <td className="py-2">{failureReasonLabel(failure.error_type ?? 'provider_failed')}</td>
-                 <td className="py-2">{failure.created_at ? new Date(failure.created_at).toLocaleString() : '—'}</td>
-               </tr>
-             ))}</tbody>
-           </table>
-         </div>
-       )}
-      </section>}
-    </div>
+              <div className="h-44 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+              <div className="h-56 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+            </div>
+          )}
+          {!failuresLoading && !failuresError && !failures && (
+            <p role="status" className="text-sm text-slate-500">Usage data has not been loaded yet.</p>
+          )}
+
+          {failures && summary && (
+            <>
+              <section aria-label="Usage summary" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                {[
+                  ['Total calls', summary.total_sessions],
+                  ['Successful', summary.successful],
+                  ['Failed', summary.failed],
+                  ['Failure rate', `${(summary.failure_rate * 100).toFixed(1)}%`],
+                  ['Average latency', `${summary.average_response_ms} ms`],
+                ].map(([label, value]) => (
+                  <article key={String(label)} className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+                    <p className="text-xs text-slate-500">{label}</p>
+                    <strong className="mt-1 block text-xl">{value}</strong>
+                  </article>
+                ))}
+              </section>
+
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-semibold">Failures</h3>
+                  {summary.interview_failures > 0 && (
+                    <Button type="button" variant="secondary" disabled={busy} onClick={() => {
+                      if (window.confirm('Retry up to 10 failed evaluations? No student content will be returned.')) {
+                        void runMutation(async () => {
+                          const result = await retryAdminInterviewFailures()
+                          setNotice(`Retry batch: ${result.queued} queued, ${result.evaluated} already evaluated, ${result.failed} still failed.`)
+                        }, 'Retry batch queued.')
+                      }
+                    }}>Retry evaluation batch</Button>
+                  )}
+                </div>
+                {pagination?.total === 0
+                  ? <p role="status" className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500 dark:border-slate-700">{summary.total_sessions === 0 ? 'No LLM calls recorded in this period' : 'No failures in this period'}</p>
+                  : (
+                    <>
+                      <div className="max-h-[55vh] overflow-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                        <table aria-label="Provider failures" className="w-full min-w-[760px] text-left text-sm">
+                          <thead className="sticky top-0 z-10 bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800 dark:text-slate-300">
+                            <tr>
+                              {['Time (Asia/Kolkata)', 'Feature', 'Provider', 'Model', 'Error category', 'Message'].map((heading) => (
+                                <th key={heading} scope="col" className="px-3 py-3">{heading}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                            {failureRows.map((failure, index) => (
+                              <tr key={`${failure.time}-${failure.provider}-${index}`}>
+                                <td className="whitespace-nowrap px-3 py-3">{formatFailureTime(failure.time)}</td>
+                                <td className="px-3 py-3 capitalize">{failure.feature}</td>
+                                <td className="px-3 py-3">{failure.provider}</td>
+                                <td className="px-3 py-3">{failure.model}</td>
+                                <td className="px-3 py-3"><Badge variant="rose">{failureCategoryLabel(failure.error_category)}</Badge></td>
+                                <td className="px-3 py-3">{failure.message}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600 dark:text-slate-300">
+                        <span>
+                          {pagination ? pagination.total === 0 ? 0 : pagination.offset + 1 : 0}
+                          {'–'}
+                          {Math.min((pagination?.offset ?? 0) + failureRows.length, pagination?.total ?? 0)}
+                          {' of '}{pagination?.total ?? 0}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <Button type="button" size="sm" variant="secondary" disabled={failurePage === 0 || failuresLoading} onClick={() => setFailurePage((page) => page - 1)}>Previous</Button>
+                          <span>Page {failurePage + 1} of {pageCount}</span>
+                          <Button type="button" size="sm" variant="secondary" disabled={failurePage + 1 >= pageCount || failuresLoading} onClick={() => setFailurePage((page) => page + 1)}>Next</Button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+              </section>
+
+              <section className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+                <h3 className="font-semibold">Usage by provider</h3>
+                {providerRows.length === 0
+                  ? <p className="mt-3 text-sm text-slate-500">No provider usage in this period.</p>
+                  : (
+                    <div className="mt-3 overflow-x-auto">
+                      <table aria-label="Usage by provider" className="w-full text-left text-sm">
+                        <thead className="text-xs text-slate-500 dark:text-slate-300">
+                          <tr>{['Provider', 'Total', 'Successful', 'Failed'].map((heading) => <th key={heading} className="px-3 py-2">{heading}</th>)}</tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {providerRows.map((row) => (
+                            <tr key={row.provider}>
+                              <td className="px-3 py-2">{row.provider}</td>
+                              <td className="px-3 py-2">{row.total}</td>
+                              <td className="px-3 py-2">{row.successful}</td>
+                              <td className="px-3 py-2">{row.failed}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+              </section>
+              <p className="text-xs text-slate-500">Metadata only. Student answers, transcripts, reports, recordings, and resume contents are not shown.</p>
+            </>
+          )}
+        </section>
+      </div>
+    )
   }
 
   const renderAudit = () => (
@@ -942,10 +1042,10 @@ export function InterviewStudioAdminPage() {
       {audit.length === 0
         ? <div className="rounded-xl border border-dashed border-slate-300 px-4 py-8 text-center text-sm text-slate-500 dark:border-slate-700">{error ? 'Audit log is unavailable.' : 'No changes recorded yet.'}</div>
         : <>
-          <div className="hidden overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 md:block">
+          <div role="region" aria-label="Scrollable audit log" tabIndex={0} className="hidden max-h-[65vh] overflow-x-auto overflow-y-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 md:block">
             <table aria-label="Interview Studio audit log" className="w-full text-left text-sm">
-              <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800 dark:text-slate-300">
-                <tr>{['When', 'Admin', 'Action', 'Item', 'Change'].map((header) => <th key={header} scope="col" className="px-4 py-3">{header}</th>)}</tr>
+              <thead className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-300">
+                <tr>{['When', 'Admin', 'Action', 'Item', 'Change'].map((header) => <th key={header} scope="col" className="sticky top-0 z-10 bg-slate-50 px-4 py-3 dark:bg-slate-800">{header}</th>)}</tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {audit.map((entry) => {
@@ -1004,8 +1104,12 @@ export function InterviewStudioAdminPage() {
       <nav aria-label="Interview Studio admin sections" className="flex flex-wrap gap-2">
         {tabs.map((item) => <Button key={item.id} size="sm" variant={tab === item.id ? 'primary' : 'secondary'} onClick={() => setTab(item.id)}>{item.label}</Button>)}
         <Button size="sm" variant="secondary" disabled={retryWait > 0} onClick={() => {
-          void queryClient.invalidateQueries({ queryKey: ['admin-interview-studio'] })
-          setRetry((value) => value + 1)
+          if (tab === 'analytics') {
+            void loadFailures()
+          } else {
+            void queryClient.invalidateQueries({ queryKey: ['admin-interview-studio'] })
+            setRetry((value) => value + 1)
+          }
         }}>{retryWait ? `Refresh in ${retryWait}s` : 'Refresh'}</Button>
       </nav>
       {tab === 'questions' && renderQuestions()}

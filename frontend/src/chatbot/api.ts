@@ -169,6 +169,25 @@ export function chatbotError(error: unknown): { message: string; retryAfter?: nu
   if (response?.status === 401) {
     return { message: 'Please sign in again to continue.' }
   }
+  if (response?.status === 503) {
+    const detail = response.data && typeof response.data === 'object'
+      && 'detail' in response.data
+      ? response.data.detail
+      : undefined
+    const providerMessages: Record<string, string> = {
+      provider_not_configured: 'The help assistant is not configured. Contact an administrator.',
+      provider_invalid_key: 'The help assistant provider rejected its credentials. Contact an administrator.',
+      provider_quota: 'The help assistant provider has no available quota. Please retry later.',
+      provider_rate_limited: 'The help assistant provider is rate-limited. Please retry shortly.',
+      provider_timeout: 'The help assistant provider timed out. Please retry.',
+      provider_model_not_found: 'The help assistant model was not found. Contact an administrator.',
+      provider_invalid_response: 'The help assistant provider returned an invalid response. Please retry.',
+      provider_unavailable: 'The help assistant provider is unavailable. Please retry.',
+    }
+    if (typeof detail === 'string' && providerMessages[detail]) {
+      return { message: providerMessages[detail] }
+    }
+  }
   if (response?.status === 422) {
     const details = response.data && typeof response.data === 'object'
       && 'detail' in response.data

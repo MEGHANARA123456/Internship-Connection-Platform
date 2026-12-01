@@ -15,15 +15,26 @@ import {
   setInterviewVideoStorageConsent,
   startInterviewSession,
 } from '../../services/interviewService'
-import type {
-  InterviewCategory,
-  InterviewMode,
-  InterviewSessionType,
+import {
+  INTERVIEW_CATEGORIES,
+  type InterviewCategory,
+  type InterviewMode,
+  type PracticeInterviewType,
+  type PracticeLevel,
+  type InterviewSessionType,
 } from '../../types/interview'
 
-const categoryOptions: Array<{ value: InterviewCategory; label: string }> = [
-  { value: 'HR', label: 'HR' },
-  { value: 'TECHNICAL', label: 'Technical' },
+const levelOptions: Array<{ value: PracticeLevel; label: string }> = [
+  { value: 'INTERN', label: 'Intern' },
+  { value: 'ENTRY', label: 'Entry level' },
+  { value: 'JUNIOR', label: 'Junior' },
+  { value: 'MID', label: 'Mid-level' },
+  { value: 'SENIOR', label: 'Senior' },
+]
+const modeOptions: Array<{ value: InterviewMode; label: string }> = [
+  { value: 'TEXT', label: 'Text' },
+  { value: 'VOICE', label: 'Voice' },
+  { value: 'VIDEO', label: 'Video' },
 ]
 
 export function InterviewSetupPage() {
@@ -34,9 +45,15 @@ export function InterviewSetupPage() {
   const requestError = useInterviewError()
   const retakeIdValue = Number(searchParams.get('retake_of_session_id'))
   const retakeId = Number.isInteger(retakeIdValue) && retakeIdValue > 0 ? retakeIdValue : undefined
-  const [category, setCategory] = useState<InterviewCategory>('TECHNICAL')
+  const [interviewType, setInterviewType] = useState<PracticeInterviewType>('TECHNICAL')
+  const [role, setRole] = useState('Software Engineer')
+  const [level, setLevel] = useState<PracticeLevel>('INTERN')
+  const [skills, setSkills] = useState('')
   const [sessionType, setSessionType] = useState<InterviewSessionType>('PRACTICE')
-  const interviewMode: InterviewMode = 'VIDEO'
+  const [interviewMode, setInterviewMode] = useState<InterviewMode>('VIDEO')
+  const category: InterviewCategory = interviewType
+  const proctoringRequired = sessionType === 'ASSESSMENT'
+    && (interviewMode === 'TEXT' || interviewMode === 'VIDEO')
   const [questionCount, setQuestionCount] = useState<5 | 10>(5)
   const [consent, setConsent] = useState(false)
   const [videoStorageConsent, setVideoStorageConsent] = useState(false)
@@ -48,6 +65,10 @@ export function InterviewSetupPage() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [createdSessionId, setCreatedSessionId] = useState<number | null>(null)
+  const selectedSkills = skills.split(',').map((skill) => skill.trim()).filter(Boolean)
+  const skillsValid = selectedSkills.length <= 10
+    && selectedSkills.every((skill) => skill.length <= 60)
+    && new Set(selectedSkills.map((skill) => skill.toLocaleLowerCase())).size === selectedSkills.length
 
   const loadRetakeSettings = useCallback(async () => {
     if (!retakeId) {
@@ -58,8 +79,19 @@ export function InterviewSetupPage() {
     setError('')
     try {
       const { session } = await getInterviewSession(retakeId)
-      setCategory(session.category === 'HR' ? 'HR' : 'TECHNICAL')
+      const savedInterviewType = session.practice_context?.interview_type
+      setInterviewType(
+        savedInterviewType === 'BEHAVIORAL'
+          ? 'HR'
+          : savedInterviewType === 'MIXED'
+            ? session.category
+            : savedInterviewType ?? session.category,
+      )
+      setRole(session.practice_context?.role ?? 'Software Engineer')
+      setLevel(session.practice_context?.level ?? 'INTERN')
+      setSkills(session.practice_context?.skills.join(', ') ?? '')
       setSessionType(session.session_type)
+      setInterviewMode(session.interview_mode)
       setQuestionCount(session.question_count === 10 ? 10 : 5)
       setVideoStorageConsent(session.video_storage_consent)
     } catch (loadError) {
@@ -85,14 +117,9 @@ export function InterviewSetupPage() {
       })
   }, [])
 
-  const changeCategory = (value: InterviewCategory) => {
-    setCategory(value)
-  }
-
   const start = async () => {
-    const proctoringRequired = interviewMode === 'VIDEO'
     if (!consent || (proctoringRequired && !proctoringConsent) || submitLock.current) return
-    if (videoStorageConsent && retentionDays === null) return
+    if (interviewMode === 'VIDEO' && videoStorageConsent && retentionDays === null) return
     submitLock.current = true
     if (proctoringRequired) {
       const request = document.fullscreenEnabled
@@ -116,8 +143,14 @@ export function InterviewSetupPage() {
           category,
           question_count: questionCount,
           interview_mode: interviewMode,
+          practice_context: {
+            role: role.trim(),
+            level,
+            interview_type: interviewType,
+            skills: selectedSkills,
+          },
           consent_acknowledged: true,
-          video_storage_consent: videoStorageConsent,
+          video_storage_consent: interviewMode === 'VIDEO' && videoStorageConsent,
           ...(retakeId ? { retake_of_session_id: retakeId } : {}),
         })
         attemptId = created.id
@@ -157,7 +190,7 @@ export function InterviewSetupPage() {
   return (
     <InterviewPageLayout
       title={retakeId ? 'Set up your retake' : 'Set up your interview'}
-      description="Choose a category. Each session is limited to 20 minutes."
+      description="Choose your role, level, interview type and answer mode. Each session is limited to 20 minutes."
       actions={<Link to={routes.interviewStudio} className="rounded-lg px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-950/40">Back to Studio</Link>}
     >
       {error && <InterviewErrorNotice message={error} onRetry={() => void loadRetakeSettings()} retrying={loadingRetake} />}
@@ -165,9 +198,9 @@ export function InterviewSetupPage() {
         <Card>
           <CardContent className="grid gap-5 py-5 sm:grid-cols-2">
             <label className="space-y-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
-              <span>Category</span>
-              <select value={category} onChange={(event) => changeCategory(event.target.value as InterviewCategory)} disabled={loadingRetake || submitting} className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white">
-                {categoryOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+              <span>Interview type</span>
+              <select value={interviewType} onChange={(event) => setInterviewType(event.target.value as PracticeInterviewType)} disabled={loadingRetake || submitting} className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white">
+                {INTERVIEW_CATEGORIES.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select>
             </label>
             <label className="space-y-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
@@ -177,27 +210,50 @@ export function InterviewSetupPage() {
                 <option value={10}>10 questions</option>
               </select>
             </label>
+            <label className="space-y-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
+              <span>Role</span>
+              <input value={role} onChange={(event) => setRole(event.target.value)} maxLength={100} required disabled={loadingRetake || submitting} className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white" placeholder="e.g. Software Engineer" />
+            </label>
+            <label className="space-y-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
+              <span>Experience level</span>
+              <select value={level} onChange={(event) => setLevel(event.target.value as PracticeLevel)} disabled={loadingRetake || submitting} className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white">
+                {levelOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            </label>
+            <label className="space-y-2 text-sm font-semibold text-slate-800 dark:text-slate-200 sm:col-span-2">
+              <span>Skills (comma-separated, up to 10)</span>
+              <input value={skills} onChange={(event) => setSkills(event.target.value)} disabled={loadingRetake || submitting} className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white" placeholder="e.g. Python, SQL, problem solving" />
+            </label>
+            {!skillsValid && <p role="alert" className="sm:col-span-2 text-sm text-rose-700 dark:text-rose-300">Enter up to 10 unique skills, each 60 characters or fewer.</p>}
           </CardContent>
         </Card>
 
         <fieldset className="space-y-3">
           <legend className="mb-3 text-sm font-semibold text-slate-900 dark:text-white">Interview mode</legend>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className={`cursor-pointer rounded-xl border p-4 focus-within:ring-2 focus-within:ring-indigo-500 ${interviewMode === 'VIDEO' ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30' : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'}`}>
-              <input type="radio" name="interviewMode" value="VIDEO" checked={interviewMode === 'VIDEO'} readOnly disabled={submitting} className="sr-only" />
-              <span className="font-semibold text-slate-900 dark:text-white">Video</span>
-              <span className="mt-1 block text-sm text-slate-600 dark:text-slate-400">Use your webcam and microphone; recording the session is optional and off by default.</span>
-            </label>
+          <div className="grid gap-3 sm:grid-cols-3">
+            {modeOptions.map((option) => (
+              <label key={option.value} className={`cursor-pointer rounded-xl border p-4 focus-within:ring-2 focus-within:ring-indigo-500 ${interviewMode === option.value ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30' : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'}`}>
+                <input type="radio" name="interviewMode" value={option.value} checked={interviewMode === option.value} onChange={() => setInterviewMode(option.value)} disabled={submitting} className="sr-only" />
+                <span className="font-semibold text-slate-900 dark:text-white">{option.label}</span>
+                <span className="mt-1 block text-sm text-slate-600 dark:text-slate-400">
+                  {option.value === 'TEXT'
+                    ? 'Type and submit your answers.'
+                    : option.value === 'VOICE'
+                      ? 'Record speech and review the transcript before submitting.'
+                      : 'Use your webcam and microphone; private recording is optional.'}
+                </span>
+              </label>
+            ))}
           </div>
         </fieldset>
 
         <fieldset className="space-y-3">
-          <legend className="mb-3 text-sm font-semibold text-slate-900 dark:text-white">Interview type</legend>
+          <legend className="mb-3 text-sm font-semibold text-slate-900 dark:text-white">Session type</legend>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className={`cursor-pointer rounded-xl border p-4 focus-within:ring-2 focus-within:ring-indigo-500 ${sessionType === 'PRACTICE' ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30' : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'}`}>
               <input type="radio" name="sessionType" value="PRACTICE" checked={sessionType === 'PRACTICE'} onChange={() => setSessionType('PRACTICE')} disabled={submitting} className="sr-only" />
               <span className="font-semibold text-slate-900 dark:text-white">Practice</span>
-              <span className="mt-1 block text-sm text-slate-600 dark:text-slate-400">Get hints and coaching feedback after each answer. You can resubmit answers.</span>
+              <span className="mt-1 block text-sm text-slate-600 dark:text-slate-400">Priya reacts briefly after each answer. Scores stay private until your report; you can resubmit answers.</span>
             </label>
             <label className={`cursor-pointer rounded-xl border p-4 focus-within:ring-2 focus-within:ring-indigo-500 ${sessionType === 'ASSESSMENT' ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30' : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'}`}>
               <input type="radio" name="sessionType" value="ASSESSMENT" checked={sessionType === 'ASSESSMENT'} onChange={() => setSessionType('ASSESSMENT')} disabled={submitting} className="sr-only" />
@@ -212,7 +268,7 @@ export function InterviewSetupPage() {
             <input id="interview-consent" type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} disabled={submitting} required className="mt-1 h-4 w-4 rounded border-amber-400 text-indigo-600 focus:ring-indigo-500" />
             <span>
               I understand that my interview answers may be sent to any AI provider configured by the platform (such as Groq, Gemini, or OpenRouter) for evaluation.
-              {' Spoken answers are transcribed by browser speech recognition when supported; typing is always available.'}
+              {' Spoken answers are transcribed by the configured speech service or browser fallback; you can review each transcript before submitting.'}
               {' Video recording requires separate, optional storage and recording consent.'}
             </span>
           </label>
@@ -237,7 +293,7 @@ export function InterviewSetupPage() {
           </div>
         )}
 
-        {interviewMode === 'VIDEO' && (
+        {proctoringRequired && (
           <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 dark:border-indigo-900 dark:bg-indigo-950/30">
             <label htmlFor="interview-proctoring-consent" className="flex cursor-pointer items-start gap-3 text-sm leading-6 text-indigo-950 dark:text-indigo-100">
               <input
@@ -262,7 +318,7 @@ export function InterviewSetupPage() {
             type="submit"
             size="lg"
             isLoading={submitting}
-            disabled={!consent || loadingRetake || (interviewMode === 'VIDEO' && !proctoringConsent)}
+            disabled={!consent || loadingRetake || !role.trim() || !skillsValid || (proctoringRequired && !proctoringConsent)}
           >
             {retakeId ? 'Create retake' : 'Start interview'}
           </Button>

@@ -88,7 +88,12 @@ function state(consented: boolean, uploading = false): InterviewVideoRecordingSt
 
 function renderRoom() {
   return render(
-    <VideoInterviewRoom sessionId={17} onBusyChange={() => undefined}>
+    <VideoInterviewRoom
+      sessionId={17}
+      questionText="Tell me about a project."
+      interviewerState="speaking"
+      onBusyChange={() => undefined}
+    >
       {() => <p>Voice and text answer controls</p>}
     </VideoInterviewRoom>,
   )
