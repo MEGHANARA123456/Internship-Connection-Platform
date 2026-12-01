@@ -2,15 +2,19 @@
 # It tells Alembic how to connect to the database and which SQLAlchemy models to use.
 from logging.config import fileConfig
 import asyncio
+import os
+import re
 
 from alembic import context
 from sqlalchemy import pool
+from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.models.base import Base
 import app.models.user
-import app.models.kb_chunk
+import app.models.interview_studio  # noqa: F401
+import app.models.kb_chunk  # noqa: F401
 from app.core.config import get_settings
 
 # Read the database URL from the app settings and set it for Alembic.
@@ -61,6 +65,11 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     connectable = async_engine_from_config(config.get_section(config.config_ini_section, {}), prefix="sqlalchemy.", poolclass=pool.NullPool)
     async with connectable.connect() as connection:
+        test_schema = os.getenv("ALEMBIC_TEST_SCHEMA")
+        if test_schema:
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", test_schema):
+                raise ValueError("Invalid Alembic test schema name")
+            await connection.execute(text(f'SET search_path TO "{test_schema}", public'))
         await connection.run_sync(do_run_migrations)
     await connectable.dispose()
 
