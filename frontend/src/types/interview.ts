@@ -232,6 +232,7 @@ export interface InterviewVideoPolicy {
 
 export interface InterviewAudioTranscript {
   transcript: string
+  raw_transcript: string
   duration_seconds: number
   long_pause_count?: number | null
   duration_token: string

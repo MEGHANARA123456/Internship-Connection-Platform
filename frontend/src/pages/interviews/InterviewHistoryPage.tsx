@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Eye, RotateCcw, Trash2, Video } from 'lucide-react'
 import { Button } from '../../components/ui/Button'
@@ -6,7 +6,7 @@ import { Badge } from '../../components/ui/Badge'
 import { DataList } from '../../components/ui/DataList'
 import { IconButton } from '../../components/ui/IconButton'
 import { useToast } from '../../components/ui/ToastProvider'
-import { InterviewErrorNotice, useInterviewError } from '../../components/interviews/InterviewErrorNotice'
+import { useInterviewError } from '../../components/interviews/InterviewErrorNotice'
 import { InterviewPageLayout } from '../../components/interviews/InterviewPageLayout'
 import { InterviewVideoRecordingPanel } from '../../components/interviews/InterviewVideoRecordingPanel'
 import { confirmAction, showToast } from '../../lib/feedback'
@@ -14,16 +14,20 @@ import { routes } from '../../lib/routes'
 import {
   deleteInterviewSession,
   getInterviewReport,
+  INTERVIEW_HISTORY_TIMEOUT_MS,
   listInterviewSessions,
 } from '../../services/interviewService'
 import type { InterviewReport, InterviewSession } from '../../types/interview'
 import { useAutoRefresh } from '../../hooks/useAutoRefresh'
+import { useAuthStore } from '../../store/auth'
 
 interface HistoryItem {
   session: InterviewSession
   report: InterviewReport | null
   reportError: string
 }
+
+const historyCache = new Map<string, HistoryItem[]>()
 
 function formatDate(value: string): string {
   return new Date(value).toLocaleString(undefined, {
@@ -44,46 +48,117 @@ function statusLabel(status: InterviewSession['status']): string {
 }
 
 export function InterviewHistoryPage() {
-  const [items, setItems] = useState<HistoryItem[]>([])
-  const [loading, setLoading] = useState(true)
+  const session = useAuthStore((state) => state.session)
+  const cacheKey = session
+    ? session.userId !== undefined
+      ? `id:${session.userId}`
+      : session.email
+        ? `email:${session.role}:${session.email.trim().toLowerCase()}`
+        : `token:${session.accessToken}`
+    : null
+  const [history, setHistory] = useState<{ cacheKey: string | null; items: HistoryItem[] }>(() => ({
+    cacheKey,
+    items: cacheKey === null ? [] : historyCache.get(cacheKey) ?? [],
+  }))
+  const [loadingState, setLoadingState] = useState(() => ({
+    cacheKey,
+    loading: cacheKey !== null && !historyCache.has(cacheKey),
+  }))
+  const [errorState, setErrorState] = useState({ cacheKey, message: '' })
   const [deletingId, setDeletingId] = useState<number | null>(null)
   const [recordingSessionId, setRecordingSessionId] = useState<number | null>(null)
-  const [error, setError] = useState('')
+  const requestIdRef = useRef(0)
+  const controllerRef = useRef<AbortController | null>(null)
   const { toast } = useToast()
   const requestError = useInterviewError()
   const navigate = useNavigate()
+  const items = history.cacheKey === cacheKey
+    ? history.items
+    : cacheKey === null
+      ? []
+      : historyCache.get(cacheKey) ?? []
+  const loading = loadingState.cacheKey === cacheKey
+    ? loadingState.loading
+    : cacheKey !== null && !historyCache.has(cacheKey)
+  const error = errorState.cacheKey === cacheKey ? errorState.message : ''
 
   const loadHistory = useCallback(async (silent = false) => {
+    if (cacheKey === null) {
+      setLoadingState({ cacheKey, loading: false })
+      return
+    }
+    const requestId = ++requestIdRef.current
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
+    let timedOut = false
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, INTERVIEW_HISTORY_TIMEOUT_MS)
     if (!silent) {
-      setLoading(true)
-      setError('')
+      setLoadingState({ cacheKey, loading: true })
+      setErrorState({ cacheKey, message: '' })
     }
     try {
-      const sessions = await listInterviewSessions()
+      const sessions = await listInterviewSessions(controller.signal)
+      if (requestId !== requestIdRef.current) return
+      const previousItems = historyCache.get(cacheKey) ?? []
+      const previousById = new Map(previousItems.map((item) => [item.session.id, item]))
+      const sessionItems = sessions.map((session): HistoryItem => ({
+        session,
+        report: previousById.get(session.id)?.report ?? null,
+        reportError: '',
+      }))
+      historyCache.set(cacheKey, sessionItems)
+      setHistory({ cacheKey, items: sessionItems })
       const nextItems = await Promise.all(sessions.map(async (session): Promise<HistoryItem> => {
         if (!hasReport(session)) return { session, report: null, reportError: '' }
         try {
-          return { session, report: await getInterviewReport(session.id), reportError: '' }
-        } catch (loadError) {
           return {
             session,
-            report: null,
+            report: await getInterviewReport(session.id, controller.signal),
+            reportError: '',
+          }
+        } catch (loadError) {
+          if (controller.signal.aborted) throw loadError
+          return {
+            session,
+            report: previousById.get(session.id)?.report ?? null,
             reportError: requestError(loadError, routes.interviewHistory),
           }
         }
       }))
-      setItems(nextItems)
-      setError('')
+      if (requestId !== requestIdRef.current) return
+      historyCache.set(cacheKey, nextItems)
+      setHistory({ cacheKey, items: nextItems })
+      setErrorState({ cacheKey, message: '' })
     } catch (loadError) {
-      if (!silent) setError(requestError(loadError, routes.interviewHistory))
+      if (requestId === requestIdRef.current) {
+        setErrorState({
+          cacheKey,
+          message: timedOut
+            ? 'Loading interview history timed out. Please retry.'
+            : requestError(loadError, routes.interviewHistory),
+        })
+      }
     } finally {
-      if (!silent) setLoading(false)
+      window.clearTimeout(timeoutId)
+      if (requestId === requestIdRef.current) {
+        if (controllerRef.current === controller) controllerRef.current = null
+        setLoadingState({ cacheKey, loading: false })
+      }
     }
-  }, [requestError])
+  }, [cacheKey, requestError])
 
   useEffect(() => {
-    void loadHistory()
-  }, [loadHistory])
+    void loadHistory(cacheKey !== null && historyCache.has(cacheKey))
+    return () => {
+      requestIdRef.current += 1
+      controllerRef.current?.abort()
+      controllerRef.current = null
+    }
+  }, [cacheKey, loadHistory])
   useAutoRefresh(() => loadHistory(true), 60_000, deletingId === null)
 
   const removeSession = async (item: HistoryItem) => {
@@ -95,13 +170,18 @@ export function InterviewHistoryPage() {
     })
     if (!confirmed) return
     setDeletingId(item.session.id)
-    setError('')
+    setErrorState({ cacheKey, message: '' })
     try {
       await deleteInterviewSession(item.session.id)
-      setItems((current) => current.filter(({ session }) => session.id !== item.session.id))
+      const nextItems = items.filter(({ session }) => session.id !== item.session.id)
+      if (cacheKey !== null) historyCache.set(cacheKey, nextItems)
+      setHistory({ cacheKey, items: nextItems })
       showToast('Interview attempt deleted.', 'success')
     } catch (deleteError) {
-      setError(requestError(deleteError, routes.interviewHistory))
+      setErrorState({
+        cacheKey,
+        message: requestError(deleteError, routes.interviewHistory),
+      })
     } finally {
       setDeletingId(null)
     }
@@ -113,7 +193,12 @@ export function InterviewHistoryPage() {
       description="Review past attempts, open reports, retake an interview, or delete an attempt and its saved data."
       actions={<Link to={routes.interviewStudio} className="rounded-lg px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-950/40">Back to Studio</Link>}
     >
-      {error && <InterviewErrorNotice message={error} onRetry={() => void loadHistory()} retrying={loading} />}
+      {error && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200">
+          <p>{error}</p>
+          <Button variant="outline" onClick={() => void loadHistory()} isLoading={loading}>Retry</Button>
+        </div>
+      )}
       {loading && items.length === 0 && <p role="status" className="text-sm text-slate-500">Loading interview history…</p>}
       <h2 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Interview attempts ({items.length})</h2>
       <DataList
@@ -121,7 +206,7 @@ export function InterviewHistoryPage() {
         rows={items}
         getRowKey={({ session }) => session.id}
         loading={loading}
-        emptyState={error ? 'Interview history is unavailable.' : 'You have no interview attempts yet.'}
+        emptyState={error ? 'Interview history is unavailable.' : 'No attempts yet.'}
         columns={[
           {
             key: 'interview',
@@ -199,7 +284,7 @@ export function InterviewHistoryPage() {
           )
         }}
       />
-      {items.length > 0 && <Button variant="outline" onClick={() => void loadHistory()} isLoading={loading}>Refresh history</Button>}
+      <Button variant="outline" onClick={() => void loadHistory()} isLoading={loading}>Refresh history</Button>
     </InterviewPageLayout>
   )
 }

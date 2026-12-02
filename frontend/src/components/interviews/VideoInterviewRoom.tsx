@@ -194,7 +194,15 @@ export const VideoInterviewRoom = forwardRef<
       setCameraError(mediaErrorMessage(error, 'camera'))
     }
     try {
-      microphoneStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true })
+      microphoneStream = await navigator.mediaDevices.getUserMedia({
+        video: false,
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      })
       setMuted(false)
     } catch (error) {
       setMicrophoneError(mediaErrorMessage(error, 'microphone'))

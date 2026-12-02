@@ -3,7 +3,7 @@ services:
     name: internsphere-api
     runtime: docker
     plan: free
-    dockerfilePath: ./backend/Dockerfile
+    dockerfilePath: ./doc/Dockerfile
     dockerContext: .
     healthCheckPath: /health
     envVars:

@@ -84,12 +84,15 @@ class Settings(BaseSettings):
     skill_gap_llm_enabled: bool = False
     interview_stt_base_url: str = "https://api.groq.com/openai"
     interview_stt_model: str = "whisper-large-v3-turbo"
+    interview_stt_language: str = "en-IN"
+    interview_stt_postprocess_enabled: bool = False
     interview_stt_api_key: str = Field(default="", repr=False)
     interview_stt_timeout_seconds: float = Field(default=45.0, gt=0, le=120)
     interview_stt_max_audio_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
     interview_stt_max_duration_seconds: int = Field(default=180, gt=0, le=600)
     interview_stt_requests_per_minute: int = Field(default=5, gt=0, le=60)
     interview_ffprobe_path: str = "ffprobe"
+    interview_ffmpeg_path: str = "ffmpeg"
     interview_video_storage_path: str = "storage/interview_recordings"
     interview_video_max_chunk_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
     interview_video_max_bytes: int = Field(default=250 * 1024 * 1024, gt=0)

@@ -10,6 +10,7 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
+from starlette.websockets import WebSocketState
 
 from app.core.database import async_session_factory
 from app.core.security import decode_token
@@ -18,6 +19,20 @@ from app.models import Application, Conversation, Interview, User
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ws", tags=["websockets"])
+
+
+async def safe_send(websocket: WebSocket, data: dict[str, Any]) -> bool:
+    """Send JSON only while both sides of the WebSocket are connected."""
+    if (
+        websocket.client_state != WebSocketState.CONNECTED
+        or websocket.application_state != WebSocketState.CONNECTED
+    ):
+        return False
+    try:
+        await websocket.send_json(data)
+    except (WebSocketDisconnect, RuntimeError):
+        return False
+    return True
 
 
 class ConnectionManager:
@@ -60,10 +75,7 @@ class ConnectionManager:
         """Send a JSON payload to every active socket for a user, pruning disconnected sockets."""
         sockets = self.active_user_connections.get(user_id, set()).copy()
         for socket in sockets:
-            try:
-                await socket.send_json(data)
-            except Exception as exc:
-                logger.warning("Error sending message to user %s: %s", user_id, exc)
+            if not await safe_send(socket, data):
                 self.disconnect_user(user_id, socket)
 
     async def broadcast_presence(self):
@@ -80,7 +92,8 @@ class ConnectionManager:
         # Notify room peers
         for peer in self.video_rooms[interview_id].copy():
             if peer != websocket:
-                await peer.send_json({"type": "peer_joined"})
+                if not await safe_send(peer, {"type": "peer_joined"}):
+                    self.disconnect_video(interview_id, peer)
 
     def disconnect_video(self, interview_id: int, websocket: WebSocket):
         """Remove a video-room socket and delete the room entry when no peers remain."""
@@ -96,7 +109,7 @@ manager = ConnectionManager()
 
 async def _authenticated_user(
     websocket: WebSocket, token: str | None = None
-) -> User | None:
+) -> int | None:
     """Resolve an active database user from a WebSocket access token."""
     token = token or websocket.query_params.get("token")
     if not token:
@@ -110,8 +123,13 @@ async def _authenticated_user(
         return None
 
     async with async_session_factory() as db:
-        user = await db.scalar(select(User).where(User.id == user_id))
-    return user if user and user.is_active else None
+        row = await db.execute(
+            select(User.id, User.is_active).where(User.id == user_id)
+        )
+        authenticated_user = row.one_or_none()
+    if authenticated_user is None or not authenticated_user.is_active:
+        return None
+    return authenticated_user.id
 
 
 async def notify_user(user_id: int, notification_data: dict[str, Any]) -> None:
@@ -132,33 +150,29 @@ async def notify_user(user_id: int, notification_data: dict[str, Any]) -> None:
 @router.websocket("/chat/{user_id}")
 async def websocket_chat_endpoint(websocket: WebSocket, user_id: int):
     """Authenticate the requested user and manage their chat socket."""
-    await websocket.accept()
+    authenticated_user_id: int | None = None
     try:
+        await websocket.accept()
         raw_auth_message = await asyncio.wait_for(websocket.receive_text(), timeout=10)
         auth_message = json.loads(raw_auth_message)
-    except WebSocketDisconnect:
-        return
-    except (TimeoutError, json.JSONDecodeError):
-        await websocket.close(code=4401)
-        return
-    if not isinstance(auth_message, dict) or auth_message.get("type") != "authenticate":
-        await websocket.close(code=4401)
-        return
-    token = auth_message.get("token")
-    if not isinstance(token, str):
-        await websocket.close(code=4401)
-        return
-    user = await _authenticated_user(websocket, token)
-    if user is None:
-        await websocket.close(code=4401)
-        return
-    if user.id != user_id:
-        await websocket.close(code=4403)
-        return
+        if not isinstance(auth_message, dict) or auth_message.get("type") != "authenticate":
+            await websocket.close(code=4401)
+            return
+        token = auth_message.get("token")
+        if not isinstance(token, str):
+            await websocket.close(code=4401)
+            return
+        authenticated_user_id = await _authenticated_user(websocket, token)
+        if authenticated_user_id is None:
+            await websocket.close(code=4401)
+            return
+        if authenticated_user_id != user_id:
+            await websocket.close(code=4403)
+            return
 
-    await websocket.send_json({"type": "authenticated"})
-    await manager.connect_user(user.id, websocket, accepted=True)
-    try:
+        if not await safe_send(websocket, {"type": "authenticated"}):
+            return
+        await manager.connect_user(authenticated_user_id, websocket, accepted=True)
         while True:
             raw_text = await websocket.receive_text()
             try:
@@ -175,17 +189,20 @@ async def websocket_chat_endpoint(websocket: WebSocket, user_id: int):
                         conversation = await db.scalar(
                             select(Conversation).where(Conversation.id == conversation_id)
                         )
-                    if conversation and user.id in {conversation.student_id, conversation.company_id}:
+                    if conversation and authenticated_user_id in {
+                        conversation.student_id,
+                        conversation.company_id,
+                    }:
                         recipient_id = (
                             conversation.company_id
-                            if user.id == conversation.student_id
+                            if authenticated_user_id == conversation.student_id
                             else conversation.student_id
                         )
                         await manager.send_personal_message(
                             recipient_id,
                             {
                                 "type": "typing",
-                                "sender_id": user.id,
+                                "sender_id": authenticated_user_id,
                                 "conversation_id": conversation_id,
                                 "is_typing": data.get("is_typing", False),
                             },
@@ -193,23 +210,29 @@ async def websocket_chat_endpoint(websocket: WebSocket, user_id: int):
 
                 # Echo back status or ping/pong
                 elif msg_type == "ping":
-                    await websocket.send_json({"type": "pong"})
+                    if not await safe_send(websocket, {"type": "pong"}):
+                        return
 
             except json.JSONDecodeError:
                 pass
     except WebSocketDisconnect:
-        manager.disconnect_user(user.id, websocket)
-        await manager.broadcast_presence()
+        pass
+    except TimeoutError:
+        if websocket.application_state == WebSocketState.CONNECTED:
+            await websocket.close(code=4401)
     except Exception as exc:
-        logger.warning("WebSocket error for user %s: %s", user.id, exc)
-        manager.disconnect_user(user.id, websocket)
+        logger.warning("WebSocket error for user %s: %s", authenticated_user_id, exc)
+    finally:
+        if authenticated_user_id is not None:
+            manager.disconnect_user(authenticated_user_id, websocket)
+            await manager.broadcast_presence()
 
 
 @router.websocket("/video-signal/{interview_id}")
 async def websocket_video_signal_endpoint(websocket: WebSocket, interview_id: int):
     """Authenticate an interview participant and relay signaling messages within the authorized video room."""
-    user = await _authenticated_user(websocket)
-    if user is None:
+    authenticated_user_id = await _authenticated_user(websocket)
+    if authenticated_user_id is None:
         await websocket.close(code=4401)
         return
 
@@ -220,7 +243,11 @@ async def websocket_video_signal_endpoint(websocket: WebSocket, interview_id: in
             if interview
             else None
         )
-    if interview is None or application is None or user.id not in {application.student_id, interview.scheduled_by}:
+    if (
+        interview is None
+        or application is None
+        or authenticated_user_id not in {application.student_id, interview.scheduled_by}
+    ):
         await websocket.close(code=4403)
         return
 
@@ -230,20 +257,14 @@ async def websocket_video_signal_endpoint(websocket: WebSocket, interview_id: in
             data = await websocket.receive_json()
             if not isinstance(data, dict):
                 continue
-            data = {**data, "sender_id": user.id}
+            data = {**data, "sender_id": authenticated_user_id}
             # Broadcast signaling messages (offer, answer, candidate) to other peers in room
             for peer in manager.video_rooms.get(interview_id, set()).copy():
                 if peer != websocket:
-                    try:
-                        await peer.send_json(data)
-                    except Exception as exc:
-                        logger.warning("Could not relay video signaling message for interview %s: %s", interview_id, exc)
-                        pass
+                    if not await safe_send(peer, data):
+                        manager.disconnect_video(interview_id, peer)
     except WebSocketDisconnect:
         manager.disconnect_video(interview_id, websocket)
         for peer in manager.video_rooms.get(interview_id, set()).copy():
-            try:
-                await peer.send_json({"type": "peer_left"})
-            except Exception as exc:
-                logger.warning("Could not notify video peers that interview %s ended: %s", interview_id, exc)
-                pass
+            if not await safe_send(peer, {"type": "peer_left"}):
+                manager.disconnect_video(interview_id, peer)

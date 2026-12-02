@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import logging
+import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -373,6 +375,26 @@ def _headers(user_id: int, role: str = "STUDENT") -> dict[str, str]:
         timedelta(minutes=30),
     )
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.mark.anyio
+async def test_interview_history_returns_empty_list_without_optional_migration_column(
+    interview_env,
+):
+    student_id = interview_env["ids"]["students"][0]
+    async with interview_env["engine"].begin() as connection:
+        await connection.exec_driver_sql(
+            "ALTER TABLE interview_sessions DROP COLUMN practice_context"
+        )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(
+            "/api/v1/interviews/sessions",
+            headers=_headers(student_id),
+        )
+
+    assert response.status_code == 200
+    assert response.json() == []
 
 
 @pytest.mark.anyio
@@ -2778,8 +2800,9 @@ async def test_voice_transcript_is_confirmed_before_saving_and_reported_with_met
 ):
     import app.services.interview_studio as interview_service
 
-    async def transcribe(_audio: bytes, _content_type: str):
-        return "Um, I recognized Python and uh SQL.", 30.0, 2
+    async def transcribe(_audio: bytes, _content_type: str, **_kwargs):
+        transcript = "Um, I recognized Python and uh SQL."
+        return transcript, transcript, 30.0, 2
 
     monkeypatch.setattr(interview_service, "transcribe_audio_clip", transcribe)
     monkeypatch.setattr(
@@ -2808,6 +2831,7 @@ async def test_voice_transcript_is_confirmed_before_saving_and_reported_with_met
         assert transcript_response.status_code == 200
         transcript = transcript_response.json()
         assert transcript["transcript"] == "Um, I recognized Python and uh SQL."
+        assert transcript["raw_transcript"] == transcript["transcript"]
         assert transcript["duration_seconds"] == 30.0
         assert transcript["long_pause_count"] == 2
         async with interview_env["sessions"]() as db:
@@ -2898,6 +2922,47 @@ async def test_voice_audio_validation_rejects_type_empty_and_oversize_uploads(in
 
 
 @pytest.mark.anyio
+async def test_voice_upload_of_sample_wav_returns_a_non_empty_transcript(
+    interview_env,
+    monkeypatch,
+):
+    import app.services.interview_studio as interview_service
+
+    sample_buffer = io.BytesIO()
+    with wave.open(sample_buffer, "wb") as sample:
+        sample.setnchannels(1)
+        sample.setsampwidth(2)
+        sample.setframerate(16000)
+        sample.writeframes(b"\x01\x00" * 32000)
+    sample_audio = sample_buffer.getvalue()
+
+    async def transcribe(audio: bytes, content_type: str, **_kwargs):
+        assert audio.startswith(b"RIFF")
+        assert len(audio) > 1000
+        assert content_type == "audio/wav"
+        transcript = "I tested my solution and explained the result."
+        return transcript, transcript, 2.0, 0
+
+    monkeypatch.setattr(interview_service, "transcribe_audio_clip", transcribe)
+    student_id = interview_env["ids"]["students"][0]
+    headers = _headers(student_id)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        session = await _create_session(client, headers, interview_mode="VOICE")
+        question = await _start_and_get_question(client, headers, session["id"])
+        response = await client.post(
+            f"/api/v1/interviews/sessions/{session['id']}/audio",
+            headers=headers,
+            data={"question_id": str(question["id"])},
+            files={"audio": ("sample.wav", sample_audio, "audio/wav")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["transcript"].strip()
+    assert response.json()["raw_transcript"] == response.json()["transcript"]
+
+
+@pytest.mark.anyio
 async def test_voice_stt_failure_can_be_retried_without_creating_an_answer(
     interview_env,
     monkeypatch,
@@ -2906,12 +2971,13 @@ async def test_voice_stt_failure_can_be_retried_without_creating_an_answer(
 
     calls = 0
 
-    async def transcribe(_audio: bytes, _content_type: str):
+    async def transcribe(_audio: bytes, _content_type: str, **_kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
             raise InterviewVoiceError(503, "stt_unavailable")
-        return "I tested my approach.", 12.5, 1
+        transcript = "I tested my approach."
+        return transcript, transcript, 12.5, 1
 
     monkeypatch.setattr(interview_service, "transcribe_audio_clip", transcribe)
     student_id = interview_env["ids"]["students"][0]
@@ -2972,10 +3038,10 @@ async def test_voice_audio_only_accepts_the_current_session_question(interview_e
 
     calls = 0
 
-    async def transcribe(_audio: bytes, _content_type: str):
+    async def transcribe(_audio: bytes, _content_type: str, **_kwargs):
         nonlocal calls
         calls += 1
-        return "Transcript.", 10.0, 0
+        return "Transcript.", "Transcript.", 10.0, 0
 
     monkeypatch.setattr(interview_service, "transcribe_audio_clip", transcribe)
     student_id = interview_env["ids"]["students"][0]
@@ -3887,7 +3953,8 @@ async def test_video_answers_reuse_voice_transcription_and_report_metrics(
     import app.services.interview_studio as interview_service
 
     async def transcribe(*_args, **_kwargs):
-        return "I um explained a clear implementation.", 12.0, 2
+        transcript = "I um explained a clear implementation."
+        return transcript, transcript, 12.0, 2
 
     monkeypatch.setattr(interview_service, "transcribe_audio_clip", transcribe)
     student_id = interview_env["ids"]["students"][0]

@@ -23,6 +23,7 @@ import type {
 } from '../types/interview'
 
 const sessionsPath = '/interviews/sessions'
+export const INTERVIEW_HISTORY_TIMEOUT_MS = 15_000
 
 export interface InterviewProviderAvailability {
   available: boolean
@@ -39,8 +40,11 @@ export async function createInterviewSession(input: InterviewSessionCreate): Pro
   return data
 }
 
-export async function listInterviewSessions(): Promise<InterviewSession[]> {
-  const { data } = await api.get<InterviewSession[]>(sessionsPath)
+export async function listInterviewSessions(signal?: AbortSignal): Promise<InterviewSession[]> {
+  const { data } = await api.get<InterviewSession[]>(sessionsPath, {
+    signal,
+    timeout: INTERVIEW_HISTORY_TIMEOUT_MS,
+  })
   return data
 }
 
@@ -209,8 +213,14 @@ export async function completeInterviewSession(sessionId: number): Promise<Inter
   return data
 }
 
-export async function getInterviewReport(sessionId: number): Promise<InterviewReport> {
-  const { data } = await api.get<InterviewReport>(`${sessionsPath}/${sessionId}/report`)
+export async function getInterviewReport(
+  sessionId: number,
+  signal?: AbortSignal,
+): Promise<InterviewReport> {
+  const { data } = await api.get<InterviewReport>(`${sessionsPath}/${sessionId}/report`, {
+    signal,
+    timeout: INTERVIEW_HISTORY_TIMEOUT_MS,
+  })
   return data
 }
 

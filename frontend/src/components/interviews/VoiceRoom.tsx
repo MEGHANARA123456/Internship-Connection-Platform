@@ -22,6 +22,8 @@ interface VoiceRoomProps {
 const ANSWER_LIMIT = 5000
 const AUDIO_MAX_BYTES = 10 * 1024 * 1024
 const AUDIO_MAX_DURATION_SECONDS = 180
+const AUDIO_MIN_BYTES = 1024
+const AUDIO_MIN_DURATION_MS = 1000
 
 interface SpeechRecognitionEventLike extends Event {
   resultIndex: number
@@ -77,6 +79,8 @@ function transcribeErrorMessage(error: unknown): string {
       audio_too_long: 'This clip exceeds the allowed duration. Re-record a shorter answer.',
       audio_too_short: 'This clip is too short to transcribe. Re-record or type your answer.',
       audio_empty: 'The recording was empty. Re-record or type your answer.',
+      audio_conversion_unavailable: 'Audio conversion is unavailable on the server. Please contact support or type your answer.',
+      audio_conversion_timeout: 'Audio conversion took too long. Re-record or type your answer.',
       invalid_audio: 'This recording could not be decoded. Re-record or type your answer.',
       audio_duration_unavailable: 'The recording duration could not be verified. Re-record or type your answer.',
       unsupported_audio_type: 'This audio format is not supported. Re-record or type your answer.',
@@ -122,12 +126,18 @@ export function VoiceRoom({
   const [microphoneNotice, setMicrophoneNotice] = useState('')
   const [speechNotice, setSpeechNotice] = useState('')
   const [meterLevel, setMeterLevel] = useState(0)
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([])
+  const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState('')
   const [clipDuration, setClipDuration] = useState<number | null>(null)
+  const [rawTranscriptState, setRawTranscriptState] = useState({ questionId, transcript: '' })
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [voiceConsent, setVoiceConsent] = useState(false)
   const [muted, setMuted] = useState(false)
   const [speaking, setSpeaking] = useState(false)
   const [listeningForAnswer, setListeningForAnswer] = useState(false)
+  const rawTranscript = rawTranscriptState.questionId === questionId
+    ? rawTranscriptState.transcript
+    : ''
   const answerRef = useRef<HTMLTextAreaElement>(null)
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const recognitionBaseRef = useRef('')
@@ -138,11 +148,29 @@ export function VoiceRoom({
   const audioContextRef = useRef<AudioContext | null>(null)
   const blobRef = useRef<Blob | null>(null)
   const recordingStartedAtRef = useRef<number | null>(null)
+  const recordingElapsedMsRef = useRef(0)
 
   useEffect(() => {
     answerRef.current?.focus({ preventScroll: true })
     answerRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
   }, [questionId])
+
+  const refreshAudioDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices()
+      setAudioDevices(devices.filter((device) => device.kind === 'audioinput'))
+    } catch {
+      setMicrophoneNotice('Microphone input devices could not be listed in this browser.')
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshAudioDevices()
+    const devices = navigator.mediaDevices
+    devices?.addEventListener?.('devicechange', refreshAudioDevices)
+    return () => devices?.removeEventListener?.('devicechange', refreshAudioDevices)
+  }, [refreshAudioDevices])
 
   const startMeter = useCallback((stream: MediaStream) => {
     if (typeof AudioContext === 'undefined') return
@@ -170,7 +198,7 @@ export function VoiceRoom({
 
   const requestMicrophone = useCallback(async (): Promise<MediaStream | null> => {
     setError('')
-    if (sharedStream) {
+    if (sharedStream && !selectedAudioDeviceId) {
       if (sharedStream.getAudioTracks().length === 0) {
         setError('No microphone track is available. Enable the microphone or type your answer.')
         return null
@@ -180,6 +208,7 @@ export function VoiceRoom({
       setRecorderStatus('ready')
       setMicrophoneNotice('Shared microphone ready. Speak to check the level meter.')
       startMeter(sharedStream)
+      void refreshAudioDevices()
       return sharedStream
     }
     if (streamRef.current) return streamRef.current
@@ -192,17 +221,31 @@ export function VoiceRoom({
       return null
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          ...(selectedAudioDeviceId ? { deviceId: { exact: selectedAudioDeviceId } } : {}),
+        },
+      })
+      if (stream.getAudioTracks().length === 0) {
+        stream.getTracks().forEach((track) => track.stop())
+        setError('No microphone track is available. Enable the microphone or type your answer.')
+        return null
+      }
       streamRef.current = stream
       setRecorderStatus('ready')
       setMicrophoneNotice('Microphone ready. Speak to check the level meter.')
       startMeter(stream)
+      void refreshAudioDevices()
       return stream
     } catch (requestError) {
       setError(microphoneErrorMessage(requestError))
       return null
     }
-  }, [sharedStream, startMeter])
+  }, [refreshAudioDevices, selectedAudioDeviceId, sharedStream, startMeter])
 
   const transcribe = useCallback(async (blob: Blob) => {
     if (blob.size > AUDIO_MAX_BYTES) {
@@ -215,7 +258,15 @@ export function VoiceRoom({
     setError('')
     try {
       const result = await transcribeInterviewAudio(sessionId, questionId, blob)
-      onAnswerChange(result.transcript)
+      const transcript = result.transcript.trim()
+      if (!transcript) {
+        setError('No speech was recognized. Re-record or type your answer.')
+        setRecorderStatus('ready')
+        return
+      }
+      setRawTranscriptState({ questionId, transcript: result.raw_transcript })
+      const existingAnswer = answer.trim()
+      onAnswerChange(existingAnswer ? `${existingAnswer} ${transcript}` : transcript)
       onDurationTokenChange(result.duration_token)
       setClipDuration(result.duration_seconds)
       setRecorderStatus('review')
@@ -225,14 +276,15 @@ export function VoiceRoom({
     } finally {
       onBusyChange(false)
     }
-  }, [onAnswerChange, onBusyChange, onDurationTokenChange, questionId, sessionId])
+  }, [answer, onAnswerChange, onBusyChange, onDurationTokenChange, questionId, sessionId])
 
   useEffect(() => {
     if (recorderStatus !== 'recording') return
     const timer = window.setInterval(() => {
       const startedAt = recordingStartedAtRef.current
-      if (startedAt === null) return
-      const elapsed = Math.floor((Date.now() - startedAt) / 1000)
+      const elapsedMs = recordingElapsedMsRef.current
+        + (startedAt === null ? 0 : Date.now() - startedAt)
+      const elapsed = Math.floor(elapsedMs / 1000)
       setRecordingSeconds(elapsed)
       if (elapsed >= AUDIO_MAX_DURATION_SECONDS) recorderRef.current?.stop()
     }, 250)
@@ -254,7 +306,7 @@ export function VoiceRoom({
   }, [sharedStream])
 
   useEffect(() => {
-    if (!sharedStream) return
+    if (!sharedStream || selectedAudioDeviceId) return
     streamRef.current = sharedStream
     setRecorderStatus('ready')
     setMicrophoneNotice('Shared microphone ready. Speak to check the level meter.')
@@ -267,7 +319,7 @@ export function VoiceRoom({
       void audioContextRef.current?.close()
       audioContextRef.current = null
     }
-  }, [sharedStream, startMeter])
+  }, [selectedAudioDeviceId, sharedStream, startMeter])
 
   useEffect(() => () => {
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -285,28 +337,29 @@ export function VoiceRoom({
       setError('Confirm the voice recording and transcription notice before recording.')
       return
     }
+    stopQuestionTts()
     const stream = streamRef.current ?? await requestMicrophone()
     if (!stream) return
     if (typeof MediaRecorder === 'undefined') {
       setError('Audio recording is not supported in this browser. You can still type your answer.')
       return
     }
-    const supportedTypes = [
-      'audio/webm;codecs=opus',
-      'audio/webm',
-      'audio/mp4',
-      'audio/ogg;codecs=opus',
-    ]
+    const supportedTypes = ['audio/webm;codecs=opus', 'audio/mp4']
     const mimeType = supportedTypes.find((type) => MediaRecorder.isTypeSupported?.(type))
+    if (!mimeType) {
+      setError('This browser does not support WebM/Opus or MP4 audio recording. You can type your answer instead.')
+      return
+    }
     try {
       const audioStream = sharedStream
+        && !selectedAudioDeviceId
         ? new MediaStream(stream.getAudioTracks())
         : stream
-      if (sharedStream && audioStream.getAudioTracks().length === 0) {
+      if (sharedStream && !selectedAudioDeviceId && audioStream.getAudioTracks().length === 0) {
         setError('No microphone track is available. Enable the microphone or type your answer.')
         return
       }
-      const recorder = new MediaRecorder(audioStream, mimeType ? { mimeType } : undefined)
+      const recorder = new MediaRecorder(audioStream, { mimeType })
       chunksRef.current = []
       blobRef.current = null
       onDurationTokenChange(null)
@@ -317,13 +370,40 @@ export function VoiceRoom({
       recorder.ondataavailable = (event) => {
         if (event.data.size > 0) chunksRef.current.push(event.data)
       }
-      recorder.onpause = () => setRecorderStatus('paused')
-      recorder.onresume = () => setRecorderStatus('recording')
+      recorder.onpause = () => {
+        const startedAt = recordingStartedAtRef.current
+        if (startedAt !== null) {
+          recordingElapsedMsRef.current += Date.now() - startedAt
+          recordingStartedAtRef.current = null
+        }
+        setRecorderStatus('paused')
+      }
+      recorder.onresume = () => {
+        recordingStartedAtRef.current = Date.now()
+        setRecorderStatus('recording')
+      }
       recorder.onstop = () => {
-        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || mimeType || 'audio/webm' })
+        const startedAt = recordingStartedAtRef.current
+        const durationMs = recordingElapsedMsRef.current
+          + (startedAt === null ? 0 : Date.now() - startedAt)
+        recordingStartedAtRef.current = null
+        recordingElapsedMsRef.current = 0
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || mimeType })
         chunksRef.current = []
+        if (durationMs < AUDIO_MIN_DURATION_MS) {
+          setError('Record for at least one second so your answer can be transcribed.')
+          setRecorderStatus('ready')
+          onBusyChange(false)
+          return
+        }
         if (!blob.size) {
           setError('The recording was empty. Check your microphone and try again, or type your answer.')
+          setRecorderStatus('ready')
+          onBusyChange(false)
+          return
+        }
+        if (blob.size < AUDIO_MIN_BYTES) {
+          setError('The recording is too small to contain a clear answer. Check your microphone and try again.')
           setRecorderStatus('ready')
           onBusyChange(false)
           return
@@ -338,13 +418,16 @@ export function VoiceRoom({
         void transcribe(blob)
       }
       recorder.onerror = () => {
+        recordingStartedAtRef.current = null
+        recordingElapsedMsRef.current = 0
         setError('Recording failed. Check microphone access, retry, or type your answer.')
         setRecorderStatus('ready')
         onBusyChange(false)
       }
       recorderRef.current = recorder
       recordingStartedAtRef.current = Date.now()
-      recorder.start()
+      recordingElapsedMsRef.current = 0
+      recorder.start(250)
       onBusyChange(true)
       setRecorderStatus('recording')
     } catch {
@@ -366,16 +449,14 @@ export function VoiceRoom({
     }
     window.speechSynthesis.cancel()
     const utterance = new SpeechSynthesisUtterance(questionText)
-    utterance.onstart = () => {
-      setSpeaking(true)
-      setSpeechNotice('')
-    }
+    utterance.onstart = () => setSpeechNotice('')
     utterance.onend = () => setSpeaking(false)
     utterance.onerror = () => {
       setSpeaking(false)
       setSpeechNotice('Question audio could not play. Read the question text above.')
     }
     try {
+      setSpeaking(true)
       window.speechSynthesis.speak(utterance)
     } catch {
       setSpeechNotice('Question audio could not play. Read the question text above.')
@@ -383,13 +464,26 @@ export function VoiceRoom({
     }
   }, [questionText])
 
+  const stopQuestionTts = useCallback(() => {
+    if (typeof window.speechSynthesis?.cancel === 'function') window.speechSynthesis.cancel()
+    setSpeaking(false)
+  }, [])
+
   useEffect(() => {
     if (!muted) speakQuestion()
-    else if (typeof window.speechSynthesis?.cancel === 'function') window.speechSynthesis.cancel()
+    else stopQuestionTts()
     return () => {
       if (typeof window.speechSynthesis?.cancel === 'function') window.speechSynthesis.cancel()
     }
-  }, [muted, questionId, speakQuestion])
+  }, [muted, questionId, speakQuestion, stopQuestionTts])
+
+  const changeAudioDevice = (deviceId: string) => {
+    if (deviceId === selectedAudioDeviceId) return
+    stopTracks()
+    setRecorderStatus(sharedStream && !deviceId ? 'ready' : 'idle')
+    setSelectedAudioDeviceId(deviceId)
+    setMicrophoneNotice(deviceId ? 'Selected microphone. Test it before recording.' : '')
+  }
 
   const startSpeakingAnswer = () => {
     if (disabled || listeningForAnswer) return
@@ -447,6 +541,7 @@ export function VoiceRoom({
     onAnswerChange('')
     onDurationTokenChange(null)
     setClipDuration(null)
+    setRawTranscriptState({ questionId, transcript: '' })
     setError('')
     setRecorderStatus(streamRef.current ? 'ready' : 'idle')
   }
@@ -455,6 +550,7 @@ export function VoiceRoom({
     onDurationTokenChange(null)
     blobRef.current = null
     setClipDuration(null)
+    setRawTranscriptState({ questionId, transcript: '' })
     if (recorderStatus === 'review') setRecorderStatus('ready')
   }
 
@@ -499,12 +595,12 @@ export function VoiceRoom({
               <Button type="button" variant="outline" size="sm" disabled={disabled || !voiceConsent || recorderStatus === 'processing'} onClick={() => void requestMicrophone()}>
                 <Mic className="mr-2 h-4 w-4" aria-hidden="true" /> Test microphone
               </Button>
-              {streamRef.current && !sharedStream && (
+              {streamRef.current && streamRef.current !== sharedStream && (
                 <Button type="button" variant="outline" size="sm" disabled={recorderStatus === 'recording' || recorderStatus === 'paused' || recorderStatus === 'processing'} onClick={releaseMicrophone}>
                   <MicOff className="mr-2 h-4 w-4" aria-hidden="true" /> Release microphone
                 </Button>
               )}
-              <Button type="button" variant="outline" size="sm" disabled={disabled || !voiceConsent || recorderStatus === 'recording' || recorderStatus === 'paused' || recorderStatus === 'processing'} onClick={() => void startRecording()}>
+              <Button type="button" variant="outline" size="sm" disabled={disabled || !voiceConsent || speaking || recorderStatus === 'recording' || recorderStatus === 'paused' || recorderStatus === 'processing'} onClick={() => void startRecording()}>
                 <Mic className="mr-2 h-4 w-4" aria-hidden="true" /> Record answer
               </Button>
             </>
@@ -551,6 +647,25 @@ export function VoiceRoom({
       <div aria-label="Microphone input level" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={meterLevel} className="h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
         <div className="h-full rounded-full bg-emerald-500 transition-[width]" style={{ width: `${meterLevel}%` }} />
       </div>
+      {allowAudioTranscription && audioDevices.length > 0 && (
+        <label className="block text-sm font-medium text-slate-700 dark:text-slate-200">
+          Microphone input
+          <select
+            aria-label="Microphone input device"
+            value={selectedAudioDeviceId}
+            onChange={(event) => changeAudioDevice(event.target.value)}
+            disabled={recorderStatus === 'recording' || recorderStatus === 'paused' || recorderStatus === 'processing'}
+            className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-800"
+          >
+            <option value="">Default microphone</option>
+            {audioDevices.map((device, index) => (
+              <option key={device.deviceId || `microphone-${index}`} value={device.deviceId}>
+                {device.label || `Microphone ${index + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {error && <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{error}</p>}
       {(recorderStatus === 'recording' || recorderStatus === 'paused') && (
         <p role="timer" aria-label="Voice answer recording time" className="text-sm font-semibold text-slate-700 dark:text-slate-200">
@@ -564,7 +679,10 @@ export function VoiceRoom({
         <Button type="button" variant="outline" size="sm" disabled={speaking || recorderStatus === 'recording' || recorderStatus === 'paused' || !speechSynthesisAvailable()} onClick={speakQuestion}>
           <Volume2 className="mr-2 h-4 w-4" aria-hidden="true" /> Replay question
         </Button>
-        <Button type="button" variant="outline" size="sm" disabled={!speechSynthesisAvailable()} onClick={() => setMuted((current) => !current)}>
+        <Button type="button" variant="outline" size="sm" disabled={!speechSynthesisAvailable()} onClick={() => {
+          if (!muted) stopQuestionTts()
+          setMuted(!muted)
+        }}>
           {muted ? <Volume2 className="mr-2 h-4 w-4" aria-hidden="true" /> : <VolumeX className="mr-2 h-4 w-4" aria-hidden="true" />}
           {muted ? 'Enable question audio' : 'Mute question audio'}
         </Button>
@@ -586,6 +704,12 @@ export function VoiceRoom({
         placeholder="Your recognized transcript appears here. Review or edit it, or type an answer."
         aria-describedby="voice-answer-count"
       />
+      {rawTranscript && rawTranscript !== answer.trim() && (
+        <details className="text-sm text-slate-600 dark:text-slate-300">
+          <summary className="cursor-pointer font-medium">View original speech transcript</summary>
+          <p className="mt-2 whitespace-pre-wrap">{rawTranscript}</p>
+        </details>
+      )}
       <p id="voice-answer-count" className={`text-right text-xs ${answer.length > ANSWER_LIMIT ? 'text-rose-700' : 'text-slate-500 dark:text-slate-400'}`}>
         {answer.length.toLocaleString()} / {ANSWER_LIMIT.toLocaleString()} characters
       </p>

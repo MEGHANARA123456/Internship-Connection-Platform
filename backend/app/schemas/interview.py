@@ -413,6 +413,7 @@ class InterviewVoiceMetrics(BaseModel):
 
 class InterviewAudioTranscriptView(BaseModel):
     transcript: str
+    raw_transcript: str
     duration_seconds: float
     long_pause_count: int | None = None
     duration_token: str

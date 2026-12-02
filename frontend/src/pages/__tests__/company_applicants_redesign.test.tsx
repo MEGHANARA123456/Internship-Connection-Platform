@@ -121,27 +121,28 @@ describe('company pipeline and shortlisted redesign', () => {
     expect(await screen.findByText('12 Oct 2026')).toBeInTheDocument()
   })
 
-  it('keeps applicant filters and actions aligned in one responsive control group', async () => {
+  it('uses the shared filter panel on applicant and shortlisted pages', async () => {
     const { unmount } = renderPage(false, '/company/applicants', 'applicants')
 
     const filters = screen.getByRole('group', { name: 'Candidate filters' })
-    expect(await within(filters).findByRole('combobox', { name: 'Sort candidates' })).toHaveClass('h-10')
-    expect(within(filters).getByRole('combobox', { name: 'Search candidate' })).toHaveClass('h-10')
+    expect(within(filters).getByRole('searchbox', { name: 'Search candidates' })).toHaveClass('h-10')
+    fireEvent.click(within(filters).getByRole('button', { name: /Filters/ }))
+    const applicantPanel = await screen.findByRole('dialog', { name: 'Candidate filters' })
+    for (const name of ['Internship', 'Applicant type', 'Sort by', 'Status']) {
+      expect(within(applicantPanel).getByRole('combobox', { name })).toBeInTheDocument()
+    }
     for (const name of ['Filter by skills', 'Filter by education']) {
-      expect(within(filters).getByRole('textbox', { name })).toHaveClass('h-10')
+      expect(within(applicantPanel).getByRole('textbox', { name })).toBeInTheDocument()
     }
-    for (const name of ['Filter by internship', 'Filter by verified skill']) {
-      expect(within(filters).getByRole('combobox', { name })).toHaveClass('h-10')
-    }
-    expect(within(filters).getByRole('button', { name: 'Apply' })).toHaveClass('h-10', 'bg-indigo-600')
-    expect(within(filters).getByRole('button', { name: 'Clear filters' })).toHaveClass('h-10')
-    expect(filters).toHaveClass('items-end', 'xl:grid-cols-4', '2xl:grid-cols-[repeat(5,minmax(0,1fr))_minmax(160px,1fr)_auto]')
+    expect(within(applicantPanel).queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument()
 
     unmount()
     renderPage(false, '/company/shortlisted', 'shortlisted')
     const shortlistedFilters = screen.getByRole('group', { name: 'Candidate filters' })
-    expect(within(shortlistedFilters).getByRole('combobox', { name: 'Sort candidates' })).toHaveClass('h-10')
-    expect(within(shortlistedFilters).getByRole('button', { name: 'Apply' })).toHaveClass('h-10', 'bg-indigo-600')
+    fireEvent.click(within(shortlistedFilters).getByRole('button', { name: /Filters/ }))
+    const shortlistedPanel = await screen.findByRole('dialog', { name: 'Candidate filters' })
+    expect(within(shortlistedPanel).getByRole('combobox', { name: 'Sort by' })).toBeInTheDocument()
+    expect(within(shortlistedPanel).queryByRole('combobox', { name: 'Status' })).not.toBeInTheDocument()
   })
 
   it('renders the seven pipeline columns with candidate counts', async () => {
@@ -165,7 +166,9 @@ describe('company pipeline and shortlisted redesign', () => {
 
   it('updates the URL and sends internship, applicant, and sort filters to the server', async () => {
     renderPage(true, '/company/pipeline')
-    const internship = screen.getByRole('combobox', { name: 'Filter by internship' })
+    fireEvent.click(screen.getByRole('button', { name: /Filters/ }))
+    const panel = await screen.findByRole('dialog', { name: 'Candidate filters' })
+    const internship = within(panel).getByRole('combobox', { name: 'Internship' })
     fireEvent.click(internship)
     fireEvent.click(await screen.findByRole('option', { name: /Sales Manager · Pune · 12 Oct \(3\) · #12/ }))
     await waitFor(() => {
@@ -175,7 +178,7 @@ describe('company pipeline and shortlisted redesign', () => {
       })
     })
 
-    fireEvent.click(screen.getByRole('combobox', { name: 'Filter by verified skill' }))
+    fireEvent.click(within(panel).getByRole('combobox', { name: 'Applicant type' }))
     fireEvent.click(screen.getByRole('option', { name: 'High match (70%+)' }))
     await waitFor(() => {
       expect(screen.getByTestId('current-query')).toHaveTextContent('applicant_filter=high_match')
@@ -184,7 +187,7 @@ describe('company pipeline and shortlisted redesign', () => {
       })
     })
 
-    fireEvent.click(screen.getByRole('combobox', { name: 'Sort candidates' }))
+    fireEvent.click(within(panel).getByRole('combobox', { name: 'Sort by' }))
     fireEvent.click(screen.getByRole('option', { name: 'Name A-Z' }))
     await waitFor(() => {
       expect(screen.getByTestId('current-query')).toHaveTextContent('sort=name')
@@ -206,11 +209,13 @@ describe('company pipeline and shortlisted redesign', () => {
     })
     renderPage(true, '/company/pipeline?internship=12&search=missing&sort=name')
 
-    fireEvent.click(await screen.findByRole('combobox', { name: 'Filter by internship' }))
+    fireEvent.click(screen.getByRole('button', { name: /Filters/ }))
+    const panel = await screen.findByRole('dialog', { name: 'Candidate filters' })
+    fireEvent.click(within(panel).getByRole('combobox', { name: 'Internship' }))
     expect(await screen.findByRole('option', { name: /Sales Manager · Pune · 12 Oct \(3\) · #12/ })).toBeInTheDocument()
     expect(await screen.findByRole('option', { name: /Sales Manager · Pune · 12 Oct \(3\) · #14/ })).toBeInTheDocument()
     expect(await screen.findByText('No candidates match these filters')).toBeInTheDocument()
-    fireEvent.click(screen.getAllByRole('button', { name: 'Clear filters' })[0])
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }))
     await waitFor(() => expect(screen.getByTestId('current-query')).toHaveTextContent(''))
   })
 

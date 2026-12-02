@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type DragEvent, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useState, type DragEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   BriefcaseBusiness,
@@ -10,16 +10,14 @@ import {
 } from 'lucide-react'
 import { api, downloadAuthenticatedFile } from '../api/client'
 import { CandidateActions } from '../components/company/CandidateActions'
+import { CandidateFilterBar } from '../components/company/CandidateFilterBar'
 import { ScheduleInterviewModal } from '../components/modals/ScheduleInterviewModal'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
-import { Card } from '../components/ui/Card'
 import { ErrorState } from '../components/ui/ErrorState'
 import { Modal } from '../components/ui/Modal'
 import { TableSkeleton } from '../components/ui/LoadingSkeleton'
 import { Textarea } from '../components/ui/Textarea'
-import { DropdownSelect } from '../components/ui/DropdownSelect'
-import { SearchBox } from '../components/ui/SearchBox'
 import { showToast } from '../lib/feedback'
 import { confirmAction } from '../lib/feedback'
 import { invalidateCompanyMetrics } from '../hooks/useCompanyMetrics'
@@ -55,131 +53,6 @@ interface CompanyInternship {
   status?: string
   created_at?: string
   applicant_count?: number
-}
-
-interface CandidateFiltersProps {
-  search: string
-  setSearch: (value: string) => void
-  internshipId: string
-  skills: string
-  setSkills: (value: string) => void
-  education: string
-  setEducation: (value: string) => void
-  applicantFilter: string
-  setApplicantFilter: (value: string) => void
-  sort: string
-  setSort: (value: string) => void
-  internships: CompanyInternship[]
-  updateFilter: (key: string, value: string) => void
-  applyFilters: () => void
-  resetFilters: () => void
-}
-
-function CandidateFilters({
-  search,
-  setSearch,
-  internshipId,
-  skills,
-  setSkills,
-  education,
-  setEducation,
-  sort,
-  setSort,
-  internships,
-  updateFilter,
-  applicantFilter,
-  setApplicantFilter,
-  applyFilters,
-  resetFilters,
-}: CandidateFiltersProps) {
-  const submitOnEnter = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'Enter') applyFilters()
-  }
-
-  return (
-    <div
-      role="group"
-      aria-label="Candidate filters"
-      className="glass-strong grid grid-cols-1 items-end gap-3 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-[repeat(5,minmax(0,1fr))_minmax(160px,1fr)_auto]"
-    >
-      <SearchBox
-        ariaLabel="Search candidate"
-        value={search}
-        onChange={setSearch}
-        onSubmit={applyFilters}
-        scope="applicants"
-        placeholder="Search candidate"
-        className="min-w-0"
-      />
-      <div className="min-w-0">
-        <DropdownSelect
-          aria-label="Filter by internship"
-          value={internshipId}
-          onChange={(value) => updateFilter('internship', value)}
-          options={[
-            { label: 'All internships', value: '' },
-            ...internshipOptions(internships),
-          ]}
-        />
-      </div>
-      <label className="min-w-0">
-        <span className="sr-only">Filter by skills</span>
-        <input
-          aria-label="Filter by skills"
-          value={skills}
-          onChange={(event) => setSkills(event.target.value)}
-          onKeyDown={submitOnEnter}
-          placeholder="Skills"
-          className="glass-input h-10 w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-800"
-        />
-      </label>
-      <label className="min-w-0">
-        <span className="sr-only">Filter by education</span>
-        <input
-          aria-label="Filter by education"
-          value={education}
-          onChange={(event) => setEducation(event.target.value)}
-          onKeyDown={submitOnEnter}
-          placeholder="Education"
-          className="glass-input h-10 w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-800"
-        />
-      </label>
-      <div className="min-w-0">
-        <DropdownSelect
-          aria-label="Filter by verified skill"
-          value={applicantFilter}
-          onChange={(value) => {
-            setApplicantFilter(value)
-          }}
-          options={[
-            { label: 'All applicants', value: '' },
-            { label: 'Verified skill', value: 'verified_skill' },
-            { label: 'Shortlisted', value: 'shortlisted' },
-            { label: 'High match (70%+)', value: 'high_match' },
-            { label: 'Not reviewed (Applied)', value: 'not_reviewed' },
-          ]}
-        />
-      </div>
-      <div className="min-w-0 xl:min-w-[160px]">
-        <span className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">Sort by</span>
-        <DropdownSelect
-          aria-label="Sort candidates"
-          value={sort}
-          onChange={setSort}
-          options={[
-            { label: 'Newest', value: 'newest' },
-            { label: 'Oldest', value: 'oldest' },
-            { label: 'Best match', value: 'best_match' },
-            { label: 'Name A-Z', value: 'name' },
-          ]}
-        />
-      </div>
-      <div className="flex h-10 min-w-0 items-center gap-2 lg:col-span-2 2xl:col-span-1">
-        <Button size="md" variant="primary" className="h-10 min-w-0 flex-1" onClick={applyFilters}>Apply</Button>
-        <Button size="md" variant="ghost" className="h-10 min-w-0 flex-1" onClick={resetFilters}>Clear filters</Button>
-      </div>
-    </div>
-  )
 }
 
 function internshipOptions(internships: CompanyInternship[]) {
@@ -222,6 +95,15 @@ const stages = [
   { key: 'ACCEPTED', label: 'Accepted', color: 'border-t-green-700' },
   { key: 'REJECTED', label: 'Rejected', color: 'border-t-rose-500' },
 ]
+
+const candidateSortOptions = [
+  { label: 'Best match', value: 'best_match' },
+  { label: 'Newest', value: 'newest' },
+  { label: 'Oldest', value: 'oldest' },
+  { label: 'Name A-Z', value: 'name' },
+]
+
+const candidateStatusOptions = stages.map(({ key, label }) => ({ label, value: key }))
 
 function initials(name: string | null) {
   return (name || 'Candidate').trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase() ?? '').join('')
@@ -393,7 +275,6 @@ export function CompanyApplicantsRedesign({
         params.page_size = '100'
       } else {
         if (view === 'shortlisted') params.status = 'SHORTLISTED'
-        else delete params.status
         params.page = String(page)
         params.page_size = '20'
       }
@@ -478,22 +359,29 @@ export function CompanyApplicantsRedesign({
     setSearchParams(next)
   }
 
-  const applyFilters = () => {
-    const next = new URLSearchParams(searchParams)
-    for (const [key, value] of [['search', search], ['skills', skills], ['education', education], ['sort', sort]]) {
-      if (value.trim()) next.set(key, value.trim())
-      else next.delete(key)
-    }
-    next.delete('page')
-    setSearchParams(next)
-  }
-
   const resetFilters = () => {
     setSearch('')
     setSkills('')
     setEducation('')
     setSort('newest')
     setSearchParams(pipeline || view === 'applicants' ? new URLSearchParams() : new URLSearchParams({ status: 'SHORTLISTED' }))
+  }
+
+  const updateSort = (value: string) => {
+    setSort(value)
+    updateFilter('sort', value)
+  }
+
+  const removeFilter = (key: string) => {
+    if (key === 'search') setSearch('')
+    else if (key === 'skills') setSkills('')
+    else if (key === 'education') setEducation('')
+    else if (key === 'sort') setSort('newest')
+    else if (key === 'applicant_filter') {
+      updateApplicantFilter('')
+      return
+    }
+    updateFilter(key, '')
   }
 
   const moveApplicant = async (item: CompanyApplicant, nextStatus: string, skipConfirmation = false) => {
@@ -595,34 +483,7 @@ export function CompanyApplicantsRedesign({
     ...stage,
     items: items.filter((item) => item.status === stage.key),
   }))
-  const activeFilterChips: Array<{ key: string; label: string }> = []
-  const selectedInternshipId = searchParams.get('internship')
-  const selectedInternship = internships.find((internship) => String(internship.id) === selectedInternshipId)
-  const applicantFilterLabels: Record<string, string> = {
-    verified_skill: 'Verified skill',
-    shortlisted: 'Shortlisted',
-    high_match: 'High match (70%+)',
-    not_reviewed: 'Not reviewed (Applied)',
-  }
-  if (searchParams.get('search')) activeFilterChips.push({ key: 'search', label: `Search: ${searchParams.get('search')}` })
-  if (selectedInternshipId) activeFilterChips.push({
-    key: 'internship',
-    label: `Internship: ${selectedInternship?.title ?? `#${selectedInternshipId}`}`,
-  })
-  if (applicantFilter) activeFilterChips.push({
-    key: 'applicant_filter',
-    label: applicantFilterLabels[applicantFilter] ?? 'Verified skill',
-  })
-  if (searchParams.get('skills')) activeFilterChips.push({ key: 'skills', label: `Skills: ${searchParams.get('skills')}` })
-  if (searchParams.get('education')) activeFilterChips.push({ key: 'education', label: `Education: ${searchParams.get('education')}` })
-  if (searchParams.get('sort') && searchParams.get('sort') !== 'newest') {
-    const sortLabel = searchParams.get('sort') === 'best_match'
-      ? 'Best match'
-      : searchParams.get('sort') === 'oldest'
-        ? 'Oldest'
-        : 'Name A-Z'
-    activeFilterChips.push({ key: 'sort', label: `Sort: ${sortLabel}` })
-  }
+  const selectedInternshipId = searchParams.get('internship') ?? ''
   const candidateActions = (item: CompanyApplicant, variant: 'stacked' | 'icons') => (
     <CandidateActions
       item={item}
@@ -645,70 +506,30 @@ export function CompanyApplicantsRedesign({
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{pipeline ? 'Hiring pipeline' : view === 'shortlisted' ? 'Shortlisted candidates' : 'Applicants'}</h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{total.toLocaleString()} candidates across your internships</p>
         </div>
-        {pipeline ? (
-          <Card className="glass-strong grid w-full gap-2 bg-white p-3 dark:bg-slate-900 sm:grid-cols-2 lg:grid-cols-4 xl:max-w-6xl">
-            <SearchBox
-              ariaLabel="Search candidate"
-              value={search}
-              onChange={setSearch}
-              onSubmit={applyFilters}
-              scope="applicants"
-              placeholder="Search candidates"
-            />
-            <DropdownSelect aria-label="Filter by internship" value={selectedInternshipId ?? ''} onChange={(value) => updateFilter('internship', value)} options={[{ label: 'All internships', value: '' }, ...internshipOptions(internships)]} />
-            <DropdownSelect aria-label="Filter by verified skill" value={applicantFilter} onChange={updateApplicantFilter} options={[
-              { label: 'All applicants', value: '' },
-              { label: 'Verified skill', value: 'verified_skill' },
-              { label: 'Shortlisted', value: 'shortlisted' },
-              { label: 'High match (70%+)', value: 'high_match' },
-              { label: 'Not reviewed (Applied)', value: 'not_reviewed' },
-            ]} />
-            <DropdownSelect aria-label="Sort candidates" value={sort} onChange={(value) => { setSort(value); updateFilter('sort', value) }} options={[{ label: 'Best match', value: 'best_match' }, { label: 'Newest', value: 'newest' }, { label: 'Oldest', value: 'oldest' }, { label: 'Name A-Z', value: 'name' }]} />
-            <input aria-label="Filter by skills" value={skills} onChange={(event) => setSkills(event.target.value)} placeholder="Skills" className="glass-input h-10 min-w-0 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-800" />
-            <input aria-label="Filter by education" value={education} onChange={(event) => setEducation(event.target.value)} placeholder="Education" className="glass-input h-10 min-w-0 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-800" />
-            <div className="flex items-center gap-2 lg:col-span-2">
-              <Button size="md" variant="primary" className="h-10 flex-1" onClick={applyFilters}>Apply</Button>
-              <Button size="md" variant="ghost" className="h-10 flex-1" onClick={resetFilters}>Clear filters</Button>
-            </div>
-          </Card>
-        ) : (
-          <CandidateFilters
-            search={search}
-            setSearch={setSearch}
-            internshipId={searchParams.get('internship') ?? ''}
-            skills={skills}
-            setSkills={setSkills}
-            education={education}
-            setEducation={setEducation}
-            applicantFilter={applicantFilter}
-            setApplicantFilter={updateApplicantFilter}
-            sort={sort}
-            setSort={setSort}
-            internships={internships}
-            updateFilter={updateFilter}
-            applyFilters={applyFilters}
-            resetFilters={resetFilters}
-          />
-        )}
+        <CandidateFilterBar
+          search={search}
+          onSearchChange={setSearch}
+          internshipId={selectedInternshipId}
+          internshipOptions={internshipOptions(internships)}
+          onInternshipChange={(value) => updateFilter('internship', value)}
+          applicantType={applicantFilter}
+          onApplicantTypeChange={updateApplicantFilter}
+          skills={skills}
+          onSkillsChange={setSkills}
+          education={education}
+          onEducationChange={setEducation}
+          sort={sort}
+          sortOptions={candidateSortOptions}
+          onSortChange={updateSort}
+          status={searchParams.get('status') ?? ''}
+          statusOptions={!pipeline && view === 'applicants' ? candidateStatusOptions : undefined}
+          onStatusChange={(value) => updateFilter('status', value)}
+          loading={loading}
+          noResults={!pipeline && !error && items.length === 0}
+          onClearAll={resetFilters}
+          onRemoveFilter={removeFilter}
+        />
       </header>
-
-      {pipeline && activeFilterChips.length > 0 && (
-        <div aria-label="Active filters" className="flex flex-wrap items-center gap-2">
-          {activeFilterChips.map((chip) => (
-            <button
-              key={chip.key}
-              type="button"
-              onClick={() => chip.key === 'applicant_filter'
-                ? updateApplicantFilter('')
-                : updateFilter(chip.key, '')}
-              className="inline-flex min-h-8 items-center gap-1 rounded-full bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-200 dark:hover:bg-indigo-900"
-            >
-              {chip.label}<X className="h-3 w-3" aria-hidden="true" />
-            </button>
-          ))}
-          <Button size="sm" variant="ghost" onClick={resetFilters}>Clear filters</Button>
-        </div>
-      )}
 
       {!pipeline && <div className="flex justify-end"><Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>Refresh</Button></div>}
       {pipeline ? (

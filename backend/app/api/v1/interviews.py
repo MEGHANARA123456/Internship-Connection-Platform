@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from typing import Annotated, Any, Awaitable
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
@@ -80,6 +81,7 @@ from app.services.interview_video import (
 router = APIRouter(prefix="/interviews", tags=["interviews"])
 legacy_router = APIRouter(prefix="/interview-sessions", tags=["interviews"])
 student_only = Annotated[User, Depends(require_roles(UserRole.STUDENT))]
+logger = logging.getLogger(__name__)
 
 
 async def _execute(operation: Awaitable[Any]) -> Any:
@@ -334,9 +336,11 @@ async def transcribe_interview_audio(
 ) -> InterviewAudioTranscriptView:
     settings = get_settings()
     max_bytes = min(settings.interview_stt_max_audio_bytes, 10 * 1024 * 1024)
+    contents = b""
+    duration_seconds: float | str = "unavailable"
     try:
         contents = await audio.read(max_bytes + 1)
-        return await _execute(
+        result = await _execute(
             transcribe_voice_answer(
                 db,
                 user.id,
@@ -346,7 +350,17 @@ async def transcribe_interview_audio(
                 audio.content_type or "",
             )
         )
+        if isinstance(result, dict):
+            duration_seconds = result.get("duration_seconds", "unavailable")
+        return result
     finally:
+        logger.info(
+            "Interview audio upload session_id=%s content_type=%s size_bytes=%d duration_seconds=%s",
+            session_id,
+            audio.content_type or "",
+            len(contents),
+            duration_seconds,
+        )
         await audio.close()
 
 

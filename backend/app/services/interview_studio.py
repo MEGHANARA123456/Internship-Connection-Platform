@@ -582,22 +582,81 @@ async def list_sessions(
     db: AsyncSession,
     student_id: int,
 ) -> list[InterviewSessionView]:
-    sessions = list(
-        (
-            await db.scalars(
-                select(InterviewSession)
-                .where(InterviewSession.student_id == student_id)
-                .order_by(InterviewSession.created_at.desc(), InterviewSession.id.desc())
+    rows = (
+        await db.execute(
+            select(
+                InterviewSession.id,
+                InterviewSession.mock_test_id,
+                InterviewSession.mock_test_version,
+                InterviewSession.session_type,
+                InterviewSession.interview_mode,
+                InterviewSession.category,
+                InterviewSession.difficulty,
+                InterviewSession.question_count,
+                InterviewSession.time_limit_seconds,
+                InterviewSession.status,
+                InterviewSession.consent_acknowledged,
+                InterviewSession.video_storage_consent,
+                InterviewSession.proctoring_consent_acknowledged,
+                InterviewSession.proctoring_max_violations,
+                InterviewSession.retake_of_session_id,
+                InterviewSession.created_at,
+                InterviewSession.started_at,
+                InterviewSession.expires_at,
+                InterviewSession.completed_at,
             )
-        ).all()
-    )
+            .where(InterviewSession.student_id == student_id)
+            .order_by(InterviewSession.created_at.desc(), InterviewSession.id.desc())
+        )
+    ).mappings().all()
+
     now = _now()
-    changed = False
-    for session in sessions:
-        changed = _expire_if_due(session, now) or changed
-    if changed:
+    views: list[InterviewSessionView] = []
+    expired_session_ids: list[int] = []
+    for row in rows:
+        session_status = row["status"]
+        if (
+            session_status == "IN_PROGRESS"
+            and row["expires_at"] is not None
+            and _aware(row["expires_at"]) <= now
+        ):
+            session_status = "EXPIRED"
+            expired_session_ids.append(row["id"])
+        views.append(
+            InterviewSessionView(
+                id=row["id"],
+                mock_test_id=row["mock_test_id"],
+                mock_test_version=row["mock_test_version"],
+                session_type=row["session_type"],
+                interview_mode=row["interview_mode"],
+                category=row["category"],
+                difficulty=row["difficulty"],
+                question_count=row["question_count"],
+                time_limit_seconds=row["time_limit_seconds"],
+                status=session_status,
+                consent_acknowledged=row["consent_acknowledged"],
+                video_storage_consent=row["video_storage_consent"],
+                proctoring_consent_acknowledged=row["proctoring_consent_acknowledged"],
+                proctoring_max_violations=row["proctoring_max_violations"],
+                retake_of_session_id=row["retake_of_session_id"],
+                created_at=row["created_at"],
+                started_at=row["started_at"],
+                expires_at=row["expires_at"],
+                completed_at=row["completed_at"],
+            )
+        )
+    if expired_session_ids:
+        await db.execute(
+            update(InterviewSession)
+            .where(
+                InterviewSession.id.in_(expired_session_ids),
+                InterviewSession.student_id == student_id,
+                InterviewSession.status == "IN_PROGRESS",
+            )
+            .values(status="EXPIRED")
+        )
         await db.commit()
-    return [_session_view(session) for session in sessions]
+    return views
 
 
 async def get_session_detail(
@@ -1087,9 +1146,10 @@ async def transcribe_voice_answer(
     await db.commit()
     started = time.perf_counter()
     try:
-        transcript, duration_seconds, long_pause_count = await transcribe_audio_clip(
+        transcript, raw_transcript, duration_seconds, long_pause_count = await transcribe_audio_clip(
             audio,
             content_type,
+            question=question.prompt,
         )
     except InterviewVoiceError as error:
         db.add(
@@ -1118,6 +1178,7 @@ async def transcribe_voice_answer(
         raise InterviewStudioError(409, "question_not_current")
     return {
         "transcript": transcript,
+        "raw_transcript": raw_transcript,
         "duration_seconds": duration_seconds,
         "long_pause_count": long_pause_count,
         "duration_token": create_audio_duration_token(

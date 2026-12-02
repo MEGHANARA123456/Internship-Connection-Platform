@@ -12,12 +12,21 @@ vi.mock('../../services/interviewService', () => ({
 
 const stream = {
   getTracks: () => [{ stop: vi.fn() }],
+  getAudioTracks: () => [{ stop: vi.fn() }],
 } as unknown as MediaStream
 
-function installMediaDevices(getUserMedia = vi.fn().mockResolvedValue(stream)) {
+function installMediaDevices(
+  getUserMedia = vi.fn().mockResolvedValue(stream),
+  enumerateDevices = vi.fn().mockResolvedValue([]),
+) {
   Object.defineProperty(navigator, 'mediaDevices', {
     configurable: true,
-    value: { getUserMedia },
+    value: {
+      getUserMedia,
+      enumerateDevices,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    },
   })
   return getUserMedia
 }
@@ -48,6 +57,7 @@ class MockMediaRecorder {
   static isTypeSupported = vi.fn(() => true)
   state = 'inactive'
   mimeType: string
+  timeslice: number | undefined
   ondataavailable: ((event: { data: Blob }) => void) | null = null
   onpause: (() => void) | null = null
   onresume: (() => void) | null = null
@@ -58,8 +68,10 @@ class MockMediaRecorder {
     this.mimeType = options?.mimeType ?? 'audio/webm'
   }
 
-  start() {
+  start(timeslice?: number) {
+    this.timeslice = timeslice
     this.state = 'recording'
+    this.ondataavailable?.({ data: new Blob([new Uint8Array(1024)], { type: this.mimeType }) })
   }
 
   pause() {
@@ -74,7 +86,7 @@ class MockMediaRecorder {
 
   stop() {
     this.state = 'inactive'
-    this.ondataavailable?.({ data: new Blob(['mock audio'], { type: this.mimeType }) })
+    this.ondataavailable?.({ data: new Blob([new Uint8Array(1024)], { type: this.mimeType }) })
     this.onstop?.()
   }
 }
@@ -131,6 +143,33 @@ describe('VoiceRoom', () => {
     expect(screen.getByLabelText('Transcript / your answer')).toBeInTheDocument()
   })
 
+  it('blocks recording while question speech is active and stops it when muted', async () => {
+    installMediaDevices()
+    class MockUtterance {
+      onstart: (() => void) | null = null
+      onend: (() => void) | null = null
+      onerror: (() => void) | null = null
+
+      constructor(_text: string) {}
+    }
+    const cancel = vi.fn()
+    const speak = vi.fn((utterance: MockUtterance) => utterance.onstart?.())
+    vi.stubGlobal('SpeechSynthesisUtterance', MockUtterance)
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: { speak, cancel },
+    })
+    render(<VoiceHarness />)
+
+    fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
+    const recordButton = screen.getByRole('button', { name: /Record answer/ })
+    await waitFor(() => expect(recordButton).toBeDisabled())
+    fireEvent.click(screen.getByRole('button', { name: /Mute question audio/ }))
+
+    await waitFor(() => expect(recordButton).toBeEnabled())
+    expect(cancel).toHaveBeenCalled()
+  })
+
   it('keeps video interview answers local when speech recognition is unsupported', () => {
     const onAnswerChange = vi.fn()
     render(<VoiceRoom
@@ -155,10 +194,18 @@ describe('VoiceRoom', () => {
   })
 
   it('lets the student edit the transcript before submitting it with verified duration', async () => {
-    installMediaDevices()
+    let now = Date.now()
+    const getUserMedia = installMediaDevices(
+      vi.fn().mockResolvedValue(stream),
+      vi.fn().mockResolvedValue([
+        { kind: 'audioinput', deviceId: 'usb-mic', label: 'USB microphone' },
+      ]),
+    )
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
     vi.stubGlobal('MediaRecorder', MockMediaRecorder)
     vi.mocked(transcribeInterviewAudio).mockResolvedValue({
       transcript: 'Recognized words.',
+      raw_transcript: 'Recognized words.',
       duration_seconds: 4.5,
       duration_token: 'signed-duration',
     })
@@ -171,11 +218,31 @@ describe('VoiceRoom', () => {
     render(<VoiceHarness />)
 
     fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
+    fireEvent.change(screen.getByLabelText('Transcript / your answer'), {
+      target: { value: 'Existing answer.' },
+    })
+    await screen.findByRole('option', { name: 'USB microphone' })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Microphone input device' }), {
+      target: { value: 'usb-mic' },
+    })
     fireEvent.click(screen.getByRole('button', { name: /Record answer/ }))
     await waitFor(() => expect(screen.getByRole('button', { name: /Stop and transcribe/ })).toBeEnabled())
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+        deviceId: { exact: 'usb-mic' },
+      },
+    })
+    now += 1200
     fireEvent.click(screen.getByRole('button', { name: /Stop and transcribe/ }))
     await screen.findByText(/Transcript ready for review/)
-    expect(screen.getByLabelText('Transcript / your answer')).toHaveValue('Recognized words.')
+    expect(screen.getByLabelText('Transcript / your answer')).toHaveValue('Existing answer. Recognized words.')
+    const uploadedAudio = vi.mocked(transcribeInterviewAudio).mock.calls[0][2]
+    expect(uploadedAudio.type).toBe('audio/webm;codecs=opus')
+    expect(uploadedAudio.size).toBe(2048)
 
     fireEvent.change(screen.getByLabelText('Transcript / your answer'), {
       target: { value: 'Edited answer with um one useful detail.' },
@@ -187,5 +254,47 @@ describe('VoiceRoom', () => {
       'Edited answer with um one useful detail.',
       'signed-duration',
     ))
+  })
+
+  it('rejects clips shorter than one second before uploading', async () => {
+    let now = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    installMediaDevices()
+    vi.stubGlobal('MediaRecorder', MockMediaRecorder)
+    render(<VoiceHarness />)
+
+    fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
+    fireEvent.click(screen.getByRole('button', { name: /Record answer/ }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /Stop and transcribe/ })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: /Stop and transcribe/ }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/at least one second/)
+    expect(transcribeInterviewAudio).not.toHaveBeenCalled()
+  })
+
+  it('keeps the existing answer and shows an error when transcription is empty', async () => {
+    let now = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    installMediaDevices()
+    vi.stubGlobal('MediaRecorder', MockMediaRecorder)
+    vi.mocked(transcribeInterviewAudio).mockResolvedValue({
+      transcript: '  ',
+      raw_transcript: '  ',
+      duration_seconds: 2,
+      duration_token: 'signed-duration',
+    })
+    render(<VoiceHarness />)
+
+    fireEvent.click(screen.getByLabelText(/I consent to microphone capture/))
+    fireEvent.change(screen.getByLabelText('Transcript / your answer'), {
+      target: { value: 'Keep this answer.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Record answer/ }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /Stop and transcribe/ })).toBeEnabled())
+    now += 1200
+    fireEvent.click(screen.getByRole('button', { name: /Stop and transcribe/ }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/No speech was recognized/)
+    expect(screen.getByLabelText('Transcript / your answer')).toHaveValue('Keep this answer.')
   })
 })
